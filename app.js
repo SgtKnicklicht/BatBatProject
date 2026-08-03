@@ -4,7 +4,7 @@ const PROFILE_KEY = "batbat.profile.v1";
 const MEMBER_KEY = "batbat.members.v1";
 const VIEW_KEY = "batbat.activeView.v1";
 const CALC_STANDARDS_KEY = "batbat.calculatorStandards.v1";
-const APP_VERSION = "1.10.7";
+const APP_VERSION = "1.10.8";
 const CHANNEL_COLUMNS = 8;
 const CHANNEL_ROWS = 5;
 const ACTIVE_CHANNELS = CHANNEL_COLUMNS * CHANNEL_ROWS;
@@ -2503,6 +2503,11 @@ function cycleTraceName(cycle, rows) {
 }
 
 function buildRateSpec(table, dataset, method) {
+  const repaired = buildRepairedRateSummary(dataset, method);
+  if (repaired?.cycles?.length) {
+    return buildRepairedRateSpec(repaired, dataset, method);
+  }
+
   const headers = table.headers;
   const massMg = plotActiveMassMg();
   const massG = massMg ? massMg / 1000 : 0;
@@ -2514,10 +2519,6 @@ function buildRateSpec(table, dataset, method) {
   const ceColumnName = coulombicEfficiencyColumn(headers);
 
   if (!cycleColumn || (!chgSpecificColumn && !dchgSpecificColumn && !chgCapacityColumn && !dchgCapacityColumn)) {
-    const repaired = buildRepairedRateSummary(dataset, method);
-    if (repaired?.cycles?.length) {
-      return buildRepairedRateSpec(repaired, dataset, method);
-    }
     return { traces: [], message: "Rate needs cycle index plus charge/discharge capacity columns." };
   }
 
@@ -2914,7 +2915,7 @@ function transformAxisValues(rows, column, axis, method, massMg) {
 }
 
 function numericSeries(rows, column) {
-  return rows.map((row) => readNumber(row[column]));
+  return rows.map((row) => readTableNumber(row[column]));
 }
 
 function pairedSeriesWithBreaks(rows, xColumn, yColumn, method, massMg, breakOnXReset = false, breakOnKindChange = false) {
@@ -3537,57 +3538,69 @@ function repairedRateSummaryFromSteps(stepTable, massG) {
   const endColumn = findColumn(headers, ["End Date", "End Time"]);
   if (!typeColumn || !capacityCol) return null;
 
+  // Neware summaries can bundle several raw half-cycles into one machine cycle.
+  // Split from chronological steps first, and keep real zero-capacity half-cycles.
   let testStart = Infinity;
-  const charge = [];
-  const discharge = [];
+  const logicalCycles = [];
   let current = null;
+  let lastKind = "";
+  const addCapacity = (existing, value) => (Number.isFinite(existing) ? existing + value : value);
+  const makeCycle = () => ({ charge: NaN, discharge: NaN, endMs: -Infinity });
   const flushCurrent = () => {
     if (!current) return;
-    if (current.kind === "charge") charge.push(current);
-    if (current.kind === "discharge") discharge.push(current);
+    if (Number.isFinite(current.charge) || Number.isFinite(current.discharge)) {
+      logicalCycles.push(current);
+    }
     current = null;
   };
+
   stepTable.rows.forEach((row) => {
-    const kind = stepTypeKind(row[typeColumn]);
-    if (!isElectrochemicalKind(kind)) {
-      flushCurrent();
-      return;
-    }
-    const capacity = capacityToMAh(readNumber(row[capacityCol]), capacityCol);
-    if (!Number.isFinite(capacity) || capacity <= 0) {
-      flushCurrent();
-      return;
-    }
     const startMs = dateValueToMs(row[startColumn]);
     const endMs = dateValueToMs(row[endColumn]);
     if (Number.isFinite(startMs)) testStart = Math.min(testStart, startMs);
-    if (!current || current.kind !== kind) {
-      flushCurrent();
-      current = { kind, capacity: 0, endMs: -Infinity };
+
+    const kind = stepTypeKind(row[typeColumn]);
+    if (!isElectrochemicalKind(kind)) {
+      lastKind = "";
+      return;
     }
-    current.capacity += capacity;
+
+    const capacity = capacityToMAh(readTableNumber(row[capacityCol]), capacityCol);
+    if (!Number.isFinite(capacity)) {
+      return;
+    }
+
+    if (!current) {
+      current = makeCycle();
+    } else if (kind === "charge" && Number.isFinite(current.discharge) && lastKind !== "charge") {
+      flushCurrent();
+      current = makeCycle();
+    }
+
+    current[kind] = addCapacity(current[kind], capacity);
     if (Number.isFinite(endMs)) current.endMs = Math.max(current.endMs, endMs);
+    lastKind = kind;
   });
   flushCurrent();
-  if (!charge.length && !discharge.length) {
+
+  if (!logicalCycles.length) {
     return cycleColumn
       ? repairedRateSummaryFromStepCycles(stepTable, cycleColumn, typeColumn, capacityCol, startColumn, endColumn, massG)
       : null;
   }
 
-  const count = Math.max(charge.length, discharge.length);
-  const cycles = Array.from({ length: count }, (_, index) => index + 1);
+  const cycles = logicalCycles.map((_, index) => index + 1);
   const timeHours = cycles.map((_, index) => {
-    const end = Math.max(charge[index]?.endMs ?? -Infinity, discharge[index]?.endMs ?? -Infinity);
+    const end = logicalCycles[index]?.endMs ?? -Infinity;
     return Number.isFinite(end) && Number.isFinite(testStart) ? (end - testStart) / 3600000 : index + 1;
   });
   return normalizeRateSummary({
     cycles,
-    charge: charge.map((item) => item.capacity),
-    discharge: discharge.map((item) => item.capacity),
+    charge: logicalCycles.map((item) => item.charge),
+    discharge: logicalCycles.map((item) => item.discharge),
     timeHours,
     massG,
-    source: "repaired step sequence",
+    source: "raw step split cycles",
   });
 }
 
@@ -3595,23 +3608,23 @@ function repairedRateSummaryFromStepCycles(stepTable, cycleColumn, typeColumn, c
   let testStart = Infinity;
   const byCycle = new Map();
   stepTable.rows.forEach((row) => {
-    const cycle = readNumber(row[cycleColumn]);
+    const cycle = readTableNumber(row[cycleColumn]);
     const kind = stepTypeKind(row[typeColumn]);
-    const capacity = capacityToMAh(readNumber(row[capacityCol]), capacityCol);
-    if (!Number.isFinite(cycle) || cycle <= 0 || !isElectrochemicalKind(kind) || !Number.isFinite(capacity) || capacity <= 0) return;
+    const capacity = capacityToMAh(readTableNumber(row[capacityCol]), capacityCol);
+    if (!Number.isFinite(cycle) || cycle <= 0 || !isElectrochemicalKind(kind) || !Number.isFinite(capacity)) return;
     const startMs = dateValueToMs(row[startColumn]);
     const endMs = dateValueToMs(row[endColumn]);
     if (Number.isFinite(startMs)) testStart = Math.min(testStart, startMs);
     if (!byCycle.has(cycle)) {
-      byCycle.set(cycle, { cycle, charge: 0, discharge: 0, endMs: -Infinity });
+      byCycle.set(cycle, { cycle, charge: NaN, discharge: NaN, endMs: -Infinity });
     }
     const entry = byCycle.get(cycle);
-    entry[kind] += capacity;
+    entry[kind] = Number.isFinite(entry[kind]) ? entry[kind] + capacity : capacity;
     if (Number.isFinite(endMs)) entry.endMs = Math.max(entry.endMs, endMs);
   });
 
   const entries = [...byCycle.values()]
-    .filter((entry) => entry.charge > 0 && entry.discharge > 0)
+    .filter((entry) => Number.isFinite(entry.charge) || Number.isFinite(entry.discharge))
     .sort((a, b) => a.cycle - b.cycle);
   if (!entries.length) return null;
 
@@ -4546,8 +4559,8 @@ function preferredSheetName(dataset, method = state.plotMethod) {
   const names = Object.keys(dataset.sheets);
   const lower = (name) => name.toLowerCase();
   const byMethod = {
-    rate: ["cycle", "summary", "step", "record"],
-    "rate-time": ["cycle", "summary", "step", "record"],
+    rate: ["step", "record", "cycle", "summary"],
+    "rate-time": ["step", "record", "cycle", "summary"],
     dqdv: ["record", "data", "cycle"],
     cd: ["record", "data", "cycle"],
     "cd-time": ["record", "data", "cycle"],
@@ -5229,6 +5242,12 @@ function readNumber(value) {
   }
   const number = Number(normalized);
   return Number.isFinite(number) ? number : 0;
+}
+
+function readTableNumber(value) {
+  const text = String(value ?? "").trim();
+  if (!text) return NaN;
+  return readNumber(value);
 }
 
 function escapeHtml(value) {
