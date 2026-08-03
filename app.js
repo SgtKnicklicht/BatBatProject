@@ -4,7 +4,7 @@ const PROFILE_KEY = "batbat.profile.v1";
 const MEMBER_KEY = "batbat.members.v1";
 const VIEW_KEY = "batbat.activeView.v1";
 const CALC_STANDARDS_KEY = "batbat.calculatorStandards.v1";
-const APP_VERSION = "1.10.8";
+const APP_VERSION = "1.10.9";
 const CHANNEL_COLUMNS = 8;
 const CHANNEL_ROWS = 5;
 const ACTIVE_CHANNELS = CHANNEL_COLUMNS * CHANNEL_ROWS;
@@ -111,6 +111,7 @@ const state = {
   plotOverlayFiles: false,
   cycleFilter: "",
   cycleStep: 1,
+  showCdRest: false,
   dqdvSmoothing: "sg",
   dqdvWindow: 9,
   dqdvPolynomial: 2,
@@ -175,6 +176,8 @@ const el = {
   cycleControls: document.querySelector("#cycleControls"),
   cycleFilterInput: document.querySelector("#cycleFilterInput"),
   cycleStepInput: document.querySelector("#cycleStepInput"),
+  cdRestToggleRow: document.querySelector("#cdRestToggleRow"),
+  cdRestToggleInput: document.querySelector("#cdRestToggleInput"),
   dqdvControls: document.querySelector("#dqdvControls"),
   dqdvSmoothingSelect: document.querySelector("#dqdvSmoothingSelect"),
   dqdvWindowInput: document.querySelector("#dqdvWindowInput"),
@@ -1216,6 +1219,7 @@ function bindPlotStyleControls() {
     state.plotSize = el.plotSizeSelect?.value || "fit";
     state.cycleFilter = el.cycleFilterInput.value.trim();
     state.cycleStep = Math.max(1, Math.round(readNumber(el.cycleStepInput.value) || 1));
+    state.showCdRest = Boolean(el.cdRestToggleInput?.checked);
     state.dqdvSmoothing = el.dqdvSmoothingSelect.value;
     state.dqdvWindow = oddNumberInRange(readNumber(el.dqdvWindowInput.value) || 9, 5, 41);
     state.dqdvPolynomial = Math.max(2, Math.min(3, Math.round(readNumber(el.dqdvPolynomialSelect.value) || 2)));
@@ -1245,6 +1249,7 @@ function bindPlotStyleControls() {
   el.plotSizeSelect?.addEventListener("change", syncStyleInputs);
   el.cycleFilterInput.addEventListener("input", syncStyleInputs);
   el.cycleStepInput.addEventListener("input", syncStyleInputs);
+  el.cdRestToggleInput?.addEventListener("change", syncStyleInputs);
   el.dqdvSmoothingSelect.addEventListener("change", syncStyleInputs);
   el.dqdvWindowInput.addEventListener("input", syncStyleInputs);
   el.dqdvPolynomialSelect.addEventListener("change", syncStyleInputs);
@@ -2424,6 +2429,7 @@ function buildCdSpec(table, dataset, preset, method) {
 
   const xColumn = preset.xColumn;
   const yColumn = preset.yColumns[0];
+  const includeRest = Boolean(state.showCdRest && ["cd", "cd-time", "cap-time"].includes(method));
   const xSeries = transformAxisValues(table.rows, xColumn, "x", method, massMg);
   const ySeries = transformAxisValues(table.rows, yColumn, "y", method, massMg);
   const groups = cdCycleGroupsForPlot(table, method === "cd" || method === "cap-time" ? capacityColumn(table.headers) : "");
@@ -2444,6 +2450,7 @@ function buildCdSpec(table, dataset, preset, method) {
       massMg,
       method === "cd",
       method === "cd" || method === "cap-time",
+      includeRest,
     );
     return {
       x: series.x,
@@ -2462,7 +2469,7 @@ function buildCdSpec(table, dataset, preset, method) {
     title: plotTitle(dataset),
     xTitle: xSeries.title,
     yTitle: ySeries.title,
-    hint: `${selectedGroups.length} of ${groups.length} cycle trace(s) shown.${method === "cd-time" || method === "cap-time" ? " Time is shown as total elapsed test time." : ""}${cycleFilterFallback ? " Cycle filter did not match; showing all cycles." : ""}`,
+    hint: `${selectedGroups.length} of ${groups.length} cycle trace(s) shown.${includeRest ? " Resting steps are included." : ""}${method === "cd-time" || method === "cap-time" ? " Time is shown as total elapsed test time." : ""}${cycleFilterFallback ? " Cycle filter did not match; showing all cycles." : ""}`,
   };
 }
 
@@ -2918,7 +2925,7 @@ function numericSeries(rows, column) {
   return rows.map((row) => readTableNumber(row[column]));
 }
 
-function pairedSeriesWithBreaks(rows, xColumn, yColumn, method, massMg, breakOnXReset = false, breakOnKindChange = false) {
+function pairedSeriesWithBreaks(rows, xColumn, yColumn, method, massMg, breakOnXReset = false, breakOnKindChange = false, includeRest = false) {
   const xSeries = transformAxisValues(rows, xColumn, "x", method, massMg).values;
   const ySeries = transformAxisValues(rows, yColumn, "y", method, massMg).values;
   const typeColumn = findColumn(Object.keys(rows[0] || {}), ["Step Type", "Step Name", "State"]);
@@ -2931,16 +2938,19 @@ function pairedSeriesWithBreaks(rows, xColumn, yColumn, method, massMg, breakOnX
     const yValue = ySeries[index];
     const kind = typeColumn ? stepTypeKind(rows[index]?.[typeColumn]) : "";
     if (kind === "rest") {
-      if (x.length && x[x.length - 1] !== null) {
+      if (!includeRest && x.length && x[x.length - 1] !== null) {
         x.push(null);
         y.push(null);
       }
-      lastX = null;
-      lastKind = "";
-      return;
+      if (!includeRest) {
+        lastX = null;
+        lastKind = "";
+        return;
+      }
     }
     if (!Number.isFinite(xValue) || !Number.isFinite(yValue)) return;
-    if (breakOnKindChange && lastKind && kind && kind !== lastKind) {
+    const activeKind = isElectrochemicalKind(kind) ? kind : "";
+    if (breakOnKindChange && lastKind && activeKind && activeKind !== lastKind) {
       x.push(null);
       y.push(null);
       lastX = null;
@@ -2952,7 +2962,7 @@ function pairedSeriesWithBreaks(rows, xColumn, yColumn, method, massMg, breakOnX
     x.push(xValue);
     y.push(yValue);
     lastX = xValue;
-    lastKind = kind || lastKind;
+    lastKind = activeKind || lastKind;
   });
 
   return { x, y };
@@ -3814,6 +3824,7 @@ function electrochemicalStepSegments(rows, headers) {
   let currentKind = "";
   const flush = () => {
     if (isElectrochemicalKind(currentKind) && current.length >= 8) groups.push({ kind: currentKind, rows: current });
+    if (currentKind === "rest" && current.length) groups.push({ kind: currentKind, rows: current });
     current = [];
     currentKind = "";
   };
@@ -3822,8 +3833,9 @@ function electrochemicalStepSegments(rows, headers) {
     const voltage = readNumber(row[voltageCol]);
     const capacity = readNumber(row[capacityCol]);
     if (kind === "rest") {
-      flush();
-      if (groups[groups.length - 1]?.kind !== "rest") groups.push({ kind: "rest", rows: [row] });
+      if (currentKind !== "rest") flush();
+      current.push(row);
+      currentKind = "rest";
       return;
     }
     if (!isElectrochemicalKind(kind) || !Number.isFinite(voltage) || !Number.isFinite(capacity)) {
@@ -4618,6 +4630,9 @@ function syncAdvancedPlotControls() {
   }
   if (el.cycleControls) {
     el.cycleControls.hidden = !["cd", "cd-time", "cap-time", "rate", "rate-time", "dqdv"].includes(state.plotMethod);
+  }
+  if (el.cdRestToggleRow) {
+    el.cdRestToggleRow.hidden = !["cd", "cd-time", "cap-time"].includes(state.plotMethod);
   }
 }
 
