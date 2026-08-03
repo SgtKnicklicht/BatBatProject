@@ -4,7 +4,7 @@ const PROFILE_KEY = "batbat.profile.v1";
 const MEMBER_KEY = "batbat.members.v1";
 const VIEW_KEY = "batbat.activeView.v1";
 const CALC_STANDARDS_KEY = "batbat.calculatorStandards.v1";
-const APP_VERSION = "1.10.4";
+const APP_VERSION = "1.10.7";
 const CHANNEL_COLUMNS = 8;
 const CHANNEL_ROWS = 5;
 const ACTIVE_CHANNELS = CHANNEL_COLUMNS * CHANNEL_ROWS;
@@ -2503,11 +2503,6 @@ function cycleTraceName(cycle, rows) {
 }
 
 function buildRateSpec(table, dataset, method) {
-  const repaired = buildRepairedRateSummary(dataset, method);
-  if (repaired?.cycles?.length) {
-    return buildRepairedRateSpec(repaired, dataset, method);
-  }
-
   const headers = table.headers;
   const massMg = plotActiveMassMg();
   const massG = massMg ? massMg / 1000 : 0;
@@ -2519,6 +2514,10 @@ function buildRateSpec(table, dataset, method) {
   const ceColumnName = coulombicEfficiencyColumn(headers);
 
   if (!cycleColumn || (!chgSpecificColumn && !dchgSpecificColumn && !chgCapacityColumn && !dchgCapacityColumn)) {
+    const repaired = buildRepairedRateSummary(dataset, method);
+    if (repaired?.cycles?.length) {
+      return buildRepairedRateSpec(repaired, dataset, method);
+    }
     return { traces: [], message: "Rate needs cycle index plus charge/discharge capacity columns." };
   }
 
@@ -4547,8 +4546,8 @@ function preferredSheetName(dataset, method = state.plotMethod) {
   const names = Object.keys(dataset.sheets);
   const lower = (name) => name.toLowerCase();
   const byMethod = {
-    rate: ["step", "record", "cycle", "summary"],
-    "rate-time": ["step", "record", "cycle", "summary"],
+    rate: ["cycle", "summary", "step", "record"],
+    "rate-time": ["cycle", "summary", "step", "record"],
     dqdv: ["record", "data", "cycle"],
     cd: ["record", "data", "cycle"],
     "cd-time": ["record", "data", "cycle"],
