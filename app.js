@@ -4,7 +4,7 @@ const PROFILE_KEY = "batbat.profile.v1";
 const MEMBER_KEY = "batbat.members.v1";
 const VIEW_KEY = "batbat.activeView.v1";
 const CALC_STANDARDS_KEY = "batbat.calculatorStandards.v1";
-const APP_VERSION = "1.10.9";
+const APP_VERSION = "1.10.10";
 const CHANNEL_COLUMNS = 8;
 const CHANNEL_ROWS = 5;
 const ACTIVE_CHANNELS = CHANNEL_COLUMNS * CHANNEL_ROWS;
@@ -2479,7 +2479,7 @@ function cdCycleGroupsForPlot(table, resetColumn = "") {
     const groups = batbatCycleGroups(table.rows, batbatCycleColumn);
     if (groups.length) return groups;
   }
-  const paired = pairedElectrochemicalCycleGroups(table.rows, table.headers);
+  const paired = pairedElectrochemicalCycleGroups(table.rows, table.headers, { includeIncomplete: true });
   if (paired.length) return paired;
   const cycleColumn = findCycleColumn(table.headers, table.rows);
   return cycleGroupsForPlot(table.rows, cycleColumn, resetColumn);
@@ -3771,28 +3771,42 @@ function electrochemicalCycleGroups(rows, headers) {
   return halfCycles.map((group, index) => [index + 1, group.rows]);
 }
 
-function pairedElectrochemicalCycleGroups(rows, headers) {
+function pairedElectrochemicalCycleGroups(rows, headers, options = {}) {
   const typeColumn = findColumn(headers, ["Step Type", "Step Name", "State"]);
   if (!typeColumn) return [];
   const segments = electrochemicalStepSegments(rows, headers);
   const activeSegments = segments.filter((segment) => isElectrochemicalKind(segment.kind));
   if (activeSegments.length < 2) return [];
 
+  const includeIncomplete = Boolean(options.includeIncomplete);
   const cycles = [];
   let currentRows = [];
+  let pendingRestRows = [];
   let hasCharge = false;
   let hasDischarge = false;
+  const currentHasActiveRows = () => currentRows.some((row) => isElectrochemicalKind(stepTypeKind(row[typeColumn])));
+  const flushIncompleteCycle = () => {
+    if (includeIncomplete && currentHasActiveRows()) cycles.push([cycles.length + 1, currentRows]);
+    currentRows = [];
+    hasCharge = false;
+    hasDischarge = false;
+  };
 
   segments.forEach((segment) => {
     if (segment.kind === "rest") {
       if (currentRows.length) currentRows.push(...segment.rows);
+      else pendingRestRows.push(...segment.rows);
       return;
     }
     if (!isElectrochemicalKind(segment.kind)) return;
     if ((segment.kind === "charge" && hasCharge && !hasDischarge) || (segment.kind === "discharge" && hasDischarge && !hasCharge)) {
-      currentRows = [];
-      hasCharge = false;
-      hasDischarge = false;
+      flushIncompleteCycle();
+      pendingRestRows = [];
+    }
+    // Leading or between-cycle rests belong to the next visible CD cycle when resting is enabled.
+    if (!currentRows.length && pendingRestRows.length) {
+      currentRows.push(...pendingRestRows);
+      pendingRestRows = [];
     }
     currentRows.push(...segment.rows);
     hasCharge = hasCharge || segment.kind === "charge";
@@ -3804,6 +3818,7 @@ function pairedElectrochemicalCycleGroups(rows, headers) {
       hasDischarge = false;
     }
   });
+  flushIncompleteCycle();
 
   return cycles;
 }
