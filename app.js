@@ -4,7 +4,7 @@ const PROFILE_KEY = "batbat.profile.v1";
 const MEMBER_KEY = "batbat.members.v1";
 const VIEW_KEY = "batbat.activeView.v1";
 const CALC_STANDARDS_KEY = "batbat.calculatorStandards.v1";
-const APP_VERSION = "1.10.10";
+const APP_VERSION = "1.11.0";
 const CHANNEL_COLUMNS = 8;
 const CHANNEL_ROWS = 5;
 const ACTIVE_CHANNELS = CHANNEL_COLUMNS * CHANNEL_ROWS;
@@ -93,6 +93,9 @@ const state = {
     color: "#5b02a3",
   },
   datasets: [],
+  converterDatasets: [],
+  converterErrors: [],
+  converterBusy: false,
   selectedDatasetId: null,
   plotFieldDatasetId: null,
   selectedSheet: null,
@@ -193,6 +196,12 @@ const el = {
   exportPlotBtn: document.querySelector("#exportPlotBtn"),
   exportSelectedCsvBtn: document.querySelector("#exportSelectedCsvBtn"),
   exportWorkbookZipBtn: document.querySelector("#exportWorkbookZipBtn"),
+  converterDropZone: document.querySelector("#converterDropZone"),
+  converterFileInput: document.querySelector("#converterFileInput"),
+  converterPrefixInput: document.querySelector("#converterPrefixInput"),
+  converterIncludeRestInput: document.querySelector("#converterIncludeRestInput"),
+  converterStatus: document.querySelector("#converterStatus"),
+  converterRenderHost: document.querySelector("#converterRenderHost"),
   generateReportBtn: document.querySelector("#generateReportBtn"),
   printReportBtn: document.querySelector("#printReportBtn"),
   reportSampleInput: document.querySelector("#reportSampleInput"),
@@ -273,6 +282,9 @@ function switchView(viewId) {
   localStorage.setItem(VIEW_KEY, viewId);
   if (viewId === "plot" && state.datasets.length) {
     window.setTimeout(renderPlot, 60);
+  }
+  if (viewId === "converter") {
+    renderConverterPanel();
   }
 }
 
@@ -1039,22 +1051,19 @@ function exportReservationHistory() {
 
 function bindFiles() {
   el.fileInput.addEventListener("change", (event) => handleFiles([...event.target.files]));
-  ["dragenter", "dragover"].forEach((name) => {
-    el.dropZone.addEventListener(name, (event) => {
-      event.preventDefault();
-      el.dropZone.classList.add("dragover");
-    });
-  });
-  ["dragleave", "drop"].forEach((name) => {
-    el.dropZone.addEventListener(name, (event) => {
-      event.preventDefault();
-      el.dropZone.classList.remove("dragover");
-    });
-  });
-  el.dropZone.addEventListener("drop", async (event) => {
+  bindDropTarget(el.dropZone, async (event) => {
     const files = await filesFromDropEvent(event);
     handleFiles(files);
   });
+  el.converterFileInput?.addEventListener("change", (event) => handleConverterFiles([...event.target.files]));
+  bindDropTarget(el.converterDropZone, async (event) => {
+    const files = await filesFromDropEvent(event);
+    handleConverterFiles(files);
+  });
+  el.exportWorkbookZipBtn?.addEventListener("click", exportConverterZip);
+  el.converterPrefixInput?.addEventListener("input", renderConverterPanel);
+  el.converterIncludeRestInput?.addEventListener("change", renderConverterPanel);
+  renderConverterPanel();
 
   el.datasetSelect.addEventListener("change", () => {
     state.selectedDatasetId = el.datasetSelect.value;
@@ -1121,7 +1130,6 @@ function bindFiles() {
   });
   el.exportPlotBtn.addEventListener("click", exportPlot);
   el.exportSelectedCsvBtn.addEventListener("click", exportSelectedCsv);
-  el.exportWorkbookZipBtn.addEventListener("click", exportAllCsv);
 }
 
 function handlePlotFamilyClick(event) {
@@ -1264,6 +1272,23 @@ function bindPlotStyleControls() {
   syncStyleInputs();
 }
 
+function bindDropTarget(zone, onDrop) {
+  if (!zone) return;
+  ["dragenter", "dragover"].forEach((name) => {
+    zone.addEventListener(name, (event) => {
+      event.preventDefault();
+      zone.classList.add("dragover");
+    });
+  });
+  ["dragleave", "drop"].forEach((name) => {
+    zone.addEventListener(name, (event) => {
+      event.preventDefault();
+      zone.classList.remove("dragover");
+    });
+  });
+  zone.addEventListener("drop", onDrop);
+}
+
 function applyMethodStyleDefaults() {
   if (!el.plotAutoColorInput?.checked) return;
   const color = plotMethodColors()[0] || "#2563eb";
@@ -1350,11 +1375,13 @@ async function handleFiles(files) {
 async function parseFile(file) {
   const extension = file.name.split(".").pop().toLowerCase();
   const id = crypto.randomUUID();
+  const sourcePath = file.webkitRelativePath || file.name;
   if (extension === "txt") {
     const text = await file.text();
     return {
       id,
       name: file.name,
+      sourcePath,
       kind: "metadata",
       type: "metadata",
       enabled: true,
@@ -1368,15 +1395,18 @@ async function parseFile(file) {
     const table = normalizeRows(parseDelimited(text, delimiter));
     const sheets = { data: table };
     const methods = inferDatasetMethods(file.name, sheets);
-    const activeMassMg = inferActiveMassMgFromSheets(sheets);
+    const sheetMassMg = inferActiveMassMgFromSheets(sheets);
+    const pathMassMg = inferActiveMassMgFromName(sourcePath);
+    const activeMassMg = Number.isFinite(sheetMassMg) ? sheetMassMg : pathMassMg;
     return {
       id,
       name: file.name,
+      sourcePath,
       kind: inferDatasetKind(file.name, sheets),
       type: primaryDatasetType(file.name, sheets, methods),
       methods,
       activeMassMg,
-      activeMassSource: Number.isFinite(activeMassMg) ? "import" : "",
+      activeMassSource: Number.isFinite(sheetMassMg) ? "import" : Number.isFinite(pathMassMg) ? "name" : "",
       enabled: true,
       sheets,
     };
@@ -1392,15 +1422,18 @@ async function parseFile(file) {
     sheets[name] = normalizeRows(rows);
   });
   const methods = inferDatasetMethods(file.name, sheets);
-  const activeMassMg = inferActiveMassMgFromSheets(sheets);
+  const sheetMassMg = inferActiveMassMgFromSheets(sheets);
+  const pathMassMg = inferActiveMassMgFromName(sourcePath);
+  const activeMassMg = Number.isFinite(sheetMassMg) ? sheetMassMg : pathMassMg;
   return {
     id,
     name: file.name,
+    sourcePath,
     kind: inferDatasetKind(file.name, sheets),
     type: primaryDatasetType(file.name, sheets, methods),
     methods,
     activeMassMg,
-    activeMassSource: Number.isFinite(activeMassMg) ? "import" : "",
+    activeMassSource: Number.isFinite(sheetMassMg) ? "import" : Number.isFinite(pathMassMg) ? "name" : "",
     enabled: true,
     sheets,
   };
@@ -1817,6 +1850,12 @@ function inferActiveMassMgFromSheets(sheets) {
   });
   candidates.sort((a, b) => a.distance - b.distance);
   return candidates[0]?.value ?? NaN;
+}
+
+function inferActiveMassMgFromName(name) {
+  const text = String(name || "");
+  const match = text.match(/(\d+(?:[.,]\d+)?)\s*(?:m\s*g|milligram)/i);
+  return match ? massMgFromText(match[0], match[0]) : NaN;
 }
 
 function tableToCells(table) {
@@ -4332,6 +4371,357 @@ function renderPreview() {
   el.previewTable.innerHTML = `<thead><tr>${headers}</tr></thead><tbody>${rows}</tbody>`;
 }
 
+async function handleConverterFiles(files) {
+  const usable = files.filter((file) => /\.(xlsx|xls|csv|tsv)$/i.test(file.name));
+  if (!usable.length) return;
+  state.converterBusy = true;
+  state.converterErrors = [];
+  renderConverterPanel(`Reading ${usable.length} file(s)...`);
+
+  const parsed = [];
+  for (const file of usable) {
+    try {
+      parsed.push(await parseFile(file));
+    } catch (error) {
+      state.converterErrors.push(`${file.name}: ${error.message || error}`);
+    }
+  }
+
+  state.converterDatasets = buildImportedDatasets(parsed).filter((dataset) => isDatasetEnabled(dataset));
+  state.converterBusy = false;
+  renderConverterPanel();
+}
+
+function converterBatchDatasets() {
+  return state.converterDatasets.length
+    ? state.converterDatasets
+    : state.datasets.filter(isDatasetEnabled);
+}
+
+function renderConverterPanel(message = "") {
+  const datasets = converterBatchDatasets();
+  if (el.exportWorkbookZipBtn) {
+    el.exportWorkbookZipBtn.disabled = state.converterBusy || !datasets.length;
+  }
+  if (el.converterStatus) {
+    const errors = state.converterErrors.length ? ` / ${state.converterErrors.length} issue(s)` : "";
+    el.converterStatus.textContent = message || (datasets.length
+      ? `${datasets.length} battery file(s) queued${errors}. ZIP will include CSV + PNG plot pairs.`
+      : "Drop files here or use the file picker.");
+  }
+  if (el.schemaList) {
+    el.schemaList.innerHTML = datasets.length
+      ? datasets.map((dataset) => {
+        const name = converterExportBaseName(dataset);
+        const mass = Number.isFinite(dataset.activeMassMg) && dataset.activeMassMg > 0
+          ? `${formatNumber(dataset.activeMassMg)} mg`
+          : "no mass";
+        const methods = converterAvailableArtifacts(dataset).join(", ") || "no exportable plots";
+        return `
+          <div class="schema-item">
+            <strong>${escapeHtml(name)}</strong>
+            <span>${escapeHtml(dataset.name)} / ${escapeHtml(mass)}</span>
+            <span>${escapeHtml(methods)}</span>
+          </div>
+        `;
+      }).join("")
+      : `<div class="schema-item"><strong>No batch files</strong><span>Drop Neware workbooks to build a ZIP export.</span></div>`;
+  }
+  if (el.previewTable) {
+    const rows = datasets.map((dataset) => [
+      converterExportBaseName(dataset),
+      dataset.name,
+      converterChannelLabel(dataset) || "",
+      converterDateStamp(dataset) || "",
+      Number.isFinite(dataset.activeMassMg) ? formatNumber(dataset.activeMassMg) : "",
+      converterAvailableArtifacts(dataset).join(", "),
+    ]);
+    el.previewTable.innerHTML = rows.length
+      ? `<thead><tr><th>Export name</th><th>Source file</th><th>Channel</th><th>Date</th><th>Mass mg</th><th>Artifacts</th></tr></thead><tbody>${rows.map((row) => `<tr>${row.map((cell) => `<td>${escapeHtml(cell)}</td>`).join("")}</tr>`).join("")}</tbody>`
+      : "";
+  }
+}
+
+function converterAvailableArtifacts(dataset) {
+  const artifacts = [];
+  const cdTable = tableForDatasetMethod(dataset, "cd-time");
+  const cdPreset = buildPlotPreset(cdTable, "cd-time");
+  if (cdTable?.rows?.length && cdPreset?.xColumn && cdPreset?.yColumns?.length) {
+    artifacts.push("V vs t CSV", "V vs t PNG");
+  }
+  if (supportsCapacityFamily(dataset)) {
+    artifacts.push("Cap vs cycle CSV", "Cap vs cycle PNG");
+  }
+  return artifacts;
+}
+
+async function exportConverterZip() {
+  const datasets = converterBatchDatasets();
+  if (!datasets.length || state.converterBusy) return;
+  if (!window.JSZip || !window.Plotly) {
+    state.converterErrors = ["ZIP export needs JSZip and Plotly to be loaded."];
+    renderConverterPanel();
+    return;
+  }
+
+  state.converterBusy = true;
+  state.converterErrors = [];
+  renderConverterPanel(`Preparing ${datasets.length} battery export(s)...`);
+
+  let finalMessage = "";
+  try {
+    const zip = new JSZip();
+    const manifest = [["Export Name", "Source File", "Active Mass mg", "Artifact", "Filename", "Rows", "Status"]];
+    const renderHost = converterRenderHost();
+
+    for (let index = 0; index < datasets.length; index += 1) {
+      const dataset = datasets[index];
+      const base = converterExportBaseName(dataset);
+      renderConverterPanel(`Exporting ${index + 1} / ${datasets.length}: ${base}`);
+      await addConverterPlotPair(zip, manifest, dataset, base, "cd-time", "cd_voltage_vs_total_time", renderHost);
+      await addConverterPlotPair(zip, manifest, dataset, base, "rate", "rate_capacity_ce_vs_cycle", renderHost);
+    }
+
+    zip.file("manifest.csv", toCsv(manifest));
+    const blob = await zip.generateAsync({ type: "blob" });
+    downloadBlob(`${converterZipBaseName()}_batbat_export.zip`, blob, "application/zip");
+    finalMessage = `Exported ${datasets.length} battery file(s) as ZIP.`;
+  } catch (error) {
+    state.converterErrors.push(error.message || String(error));
+    finalMessage = "ZIP export failed.";
+  } finally {
+    state.converterBusy = false;
+    renderConverterPanel(finalMessage);
+  }
+}
+
+async function addConverterPlotPair(zip, manifest, dataset, base, method, label, renderHost) {
+  try {
+    const result = converterPlotSpec(dataset, method);
+    if (!result?.spec?.traces?.length) {
+      manifest.push([base, dataset.name, dataset.activeMassMg || "", label, "", 0, "skipped: no matching plot data"]);
+      return;
+    }
+
+    const traces = orderedTracesForExport(result.spec.traces);
+    const csvRows = plotTraceCsvRows(result.spec, traces);
+    const csvName = `${base}_${label}.csv`;
+    zip.file(csvName, toCsv(csvRows));
+    manifest.push([base, dataset.name, dataset.activeMassMg || "", label, csvName, csvRows.length - 1, "ok"]);
+
+    const pngName = `${base}_${label}.png`;
+    const pngBlob = await renderPlotPngBlob(renderHost, result.spec);
+    zip.file(pngName, pngBlob);
+    manifest.push([base, dataset.name, dataset.activeMassMg || "", `${label}.png`, pngName, result.spec.traces.length, "ok"]);
+  } catch (error) {
+    const message = error.message || String(error);
+    state.converterErrors.push(`${dataset.name} ${label}: ${message}`);
+    manifest.push([base, dataset.name, dataset.activeMassMg || "", label, "", 0, `failed: ${message}`]);
+  }
+}
+
+function converterPlotSpec(dataset, method) {
+  const table = tableForDatasetMethod(dataset, method);
+  if (!table?.rows?.length) return null;
+  return withConverterPlotContext(dataset, method, () => ({ spec: buildPlotSpec(table, dataset), table }));
+}
+
+function withConverterPlotContext(dataset, method, callback) {
+  const previous = {
+    method: state.plotMethod,
+    family: state.plotFamily,
+    mode: state.plotMode,
+    theme: state.plotTheme,
+    legend: state.plotLegend,
+    gradient: state.plotGradient,
+    cycleFilter: state.cycleFilter,
+    cycleStep: state.cycleStep,
+    showCdRest: state.showCdRest,
+    plotFieldDatasetId: state.plotFieldDatasetId,
+    batteryName: el.plotBatteryNameInput?.value || "",
+    activeMass: el.plotActiveMassInput?.value || "",
+  };
+  state.plotMethod = method;
+  state.plotFamily = familyForMethod(method);
+  state.plotMode = method === "rate" ? "lines+markers" : "lines";
+  state.plotTheme = "light";
+  state.plotLegend = "auto";
+  state.plotGradient = "plasma";
+  state.cycleFilter = "";
+  state.cycleStep = 1;
+  state.showCdRest = method === "cd-time" ? Boolean(el.converterIncludeRestInput?.checked) : false;
+  if (el.plotBatteryNameInput) el.plotBatteryNameInput.value = converterPlotTitleName(dataset);
+  if (el.plotActiveMassInput) {
+    el.plotActiveMassInput.value = Number.isFinite(dataset.activeMassMg) && dataset.activeMassMg > 0
+      ? formatNumber(dataset.activeMassMg)
+      : "";
+  }
+  try {
+    return callback();
+  } finally {
+    state.plotMethod = previous.method;
+    state.plotFamily = previous.family;
+    state.plotMode = previous.mode;
+    state.plotTheme = previous.theme;
+    state.plotLegend = previous.legend;
+    state.plotGradient = previous.gradient;
+    state.cycleFilter = previous.cycleFilter;
+    state.cycleStep = previous.cycleStep;
+    state.showCdRest = previous.showCdRest;
+    state.plotFieldDatasetId = previous.plotFieldDatasetId;
+    if (el.plotBatteryNameInput) el.plotBatteryNameInput.value = previous.batteryName;
+    if (el.plotActiveMassInput) el.plotActiveMassInput.value = previous.activeMass;
+  }
+}
+
+async function renderPlotPngBlob(node, spec) {
+  const theme = plotThemeTokens();
+  const layout = spec.is3d ? plot3dLayout(spec, theme) : plot2dLayout(spec, theme);
+  await Plotly.react(node, spec.traces, layout, { responsive: false, displayModeBar: false, staticPlot: true });
+  const dataUrl = await Plotly.toImage(node, { format: "png", width: 1600, height: 960, scale: 2 });
+  Plotly.purge(node);
+  return dataUrlToBlob(dataUrl);
+}
+
+function converterRenderHost() {
+  if (el.converterRenderHost) return el.converterRenderHost;
+  const node = document.createElement("div");
+  node.className = "converter-render-host";
+  document.body.append(node);
+  return node;
+}
+
+function dataUrlToBlob(dataUrl) {
+  const [meta, data] = dataUrl.split(",");
+  const mime = meta.match(/data:(.*?);base64/)?.[1] || "application/octet-stream";
+  const binary = atob(data);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  return new Blob([bytes], { type: mime });
+}
+
+function converterZipBaseName() {
+  const typed = el.converterPrefixInput?.value?.trim();
+  if (typed) return safeExportName(typed);
+  const date = new Date();
+  const stamp = `${date.getFullYear()}${String(date.getMonth() + 1).padStart(2, "0")}${String(date.getDate()).padStart(2, "0")}`;
+  return `batbat_batch_${stamp}`;
+}
+
+function converterExportBaseName(dataset) {
+  return safeExportName([
+    converterBatteryLabel(dataset),
+    converterChannelLabel(dataset),
+    converterDateStamp(dataset),
+  ].filter(Boolean).join("_") || dataset?.name || "battery");
+}
+
+function safeExportName(value) {
+  return String(value || "data")
+    .replace(/[^a-z0-9]+/gi, "_")
+    .replace(/^_+|_+$/g, "")
+    .toLowerCase();
+}
+
+function converterPlotTitleName(dataset) {
+  return converterExportBaseName(dataset).replace(/_/g, " ");
+}
+
+function converterBatteryLabel(dataset) {
+  const base = sourceBaseName(dataset);
+  const channelPattern = base.match(/^(.+?)-\d+-\d+-\d+$/) || base.match(/^(.+?)-\d+-\d+$/);
+  if (channelPattern) return channelPattern[1];
+  const fromWorkbook = converterMetadataValue(dataset, ["Battery", "Cell", "Sample", "Test Name", "Barcode"]);
+  if (fromWorkbook) return fromWorkbook;
+  return base.replace(/[-_ ]?ch(?:annel)?[-_ ]?\d+(?:[-_ ]\d+)?/i, "").replace(/[-_ ]?\d{8}$/i, "") || base;
+}
+
+function converterChannelLabel(dataset) {
+  const base = sourceBaseName(dataset);
+  const full = String(dataset?.sourcePath || dataset?.name || "");
+  const match = full.match(/(?:^|[\\/ _-])\d{6,}-(\d+)-(\d+)-\d+(?=\.[^.]+$|[\\/]|$)/)
+    || base.match(/-(\d+)-(\d+)-\d+$/)
+    || base.match(/-(\d+)-(\d+)$/)
+    || base.match(/(?:^|[ _-])(?:ch|channel)?\s*(\d+)[_-](\d+)(?:[ _-]|$)/i)
+    || base.match(/(?:^|[ _-])ch(?:annel)?\s*(\d+)(?:[ _-]|$)/i);
+  if (match) return match[2] ? `ch${match[1]}-${match[2]}` : `ch${match[1]}`;
+  const fromWorkbook = converterMetadataValue(dataset, ["Channel", "Chan.", "Channel ID"]);
+  return cleanChannelLabel(fromWorkbook);
+}
+
+function cleanChannelLabel(value) {
+  const text = String(value || "").trim();
+  if (!text || text.length > 20) return "";
+  const pair = text.match(/(\d+)\D+(\d+)/);
+  if (pair) return `ch${pair[1]}-${pair[2]}`;
+  const single = text.match(/(\d+)/);
+  return single ? `ch${single[1]}` : "";
+}
+
+function converterDateStamp(dataset) {
+  const fromWorkbook = converterFirstDateMs(dataset);
+  if (Number.isFinite(fromWorkbook)) return formatDateStamp(fromWorkbook);
+  const text = String(dataset?.sourcePath || dataset?.name || "");
+  const dateMatch = text.match(/(20\d{2})[-_. ]?(\d{2})[-_. ]?(\d{2})/) || text.match(/(\d{2})[.](\d{2})[.](20\d{2})/);
+  if (!dateMatch) return "";
+  if (dateMatch[1].length === 4) return `${dateMatch[1]}${dateMatch[2]}${dateMatch[3]}`;
+  return `${dateMatch[3]}${dateMatch[2]}${dateMatch[1]}`;
+}
+
+function converterFirstDateMs(dataset) {
+  for (const table of Object.values(dataset?.sheets || {})) {
+    const dateColumn = findColumn(table.headers || [], ["Date", "Start Date", "Oneset Date", "Onset Date", "End Date"]);
+    if (!dateColumn) continue;
+    for (const row of table.rows || []) {
+      const value = dateValueToMs(row[dateColumn]);
+      if (Number.isFinite(value)) return value;
+    }
+  }
+  return NaN;
+}
+
+function formatDateStamp(ms) {
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return "";
+  return [
+    date.getFullYear(),
+    String(date.getMonth() + 1).padStart(2, "0"),
+    String(date.getDate()).padStart(2, "0"),
+  ].join("");
+}
+
+function converterMetadataValue(dataset, labels) {
+  const normalizedLabels = labels.map((label) => normalizeColumnName(label));
+  for (const table of Object.values(dataset?.sheets || {})) {
+    const cells = tableToCells(table);
+    for (let rowIndex = 0; rowIndex < cells.length; rowIndex += 1) {
+      for (let colIndex = 0; colIndex < cells[rowIndex].length; colIndex += 1) {
+        const cell = String(cells[rowIndex][colIndex] ?? "").trim();
+        if (!cell) continue;
+        const normalized = normalizeColumnName(cell);
+        if (!normalizedLabels.some((label) => normalized === label || normalized.includes(label))) continue;
+        const candidates = [
+          cells[rowIndex][colIndex + 1],
+          cells[rowIndex][colIndex + 2],
+          cells[rowIndex + 1]?.[colIndex],
+          cells[rowIndex + 1]?.[colIndex + 1],
+        ];
+        const value = candidates.map((candidate) => String(candidate ?? "").trim()).find(Boolean);
+        if (value && !normalizedLabels.includes(normalizeColumnName(value))) return value.slice(0, 80);
+      }
+    }
+  }
+  return "";
+}
+
+function sourceBaseName(dataset) {
+  return String(dataset?.sourcePath || dataset?.name || "battery")
+    .replace(/\\/g, "/")
+    .split("/")
+    .pop()
+    .replace(/\.[^.]+$/, "");
+}
+
 function generateReport() {
   const dataSets = state.datasets.filter((dataset) => isDatasetEnabled(dataset) && Object.keys(dataset.sheets).length);
   const metaSets = state.datasets.filter((dataset) => dataset.kind === "metadata");
@@ -5158,7 +5548,12 @@ function toCsv(rows) {
 
 function downloadText(filename, text) {
   const blob = new Blob([text], { type: "text/csv;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
+  downloadBlob(filename, blob, "text/csv;charset=utf-8");
+}
+
+function downloadBlob(filename, blob, type = "application/octet-stream") {
+  const payload = blob instanceof Blob ? blob : new Blob([blob], { type });
+  const url = URL.createObjectURL(payload);
   const link = document.createElement("a");
   link.href = url;
   link.download = filename;

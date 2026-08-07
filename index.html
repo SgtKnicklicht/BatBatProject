@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>BatBat Project</title>
     <link rel="preconnect" href="https://cdn.jsdelivr.net" />
-    <link rel="stylesheet" href="styles.css?v=1.10.10" />
+    <link rel="stylesheet" href="styles.css?v=1.11.0" />
   </head>
   <body>
     <div class="app-shell">
@@ -15,7 +15,7 @@
           <div>
             <strong>BatBat</strong>
             <span>Battery toolkit</span>
-            <small id="appVersion" class="app-version">v1.10.10</small>
+            <small id="appVersion" class="app-version">v1.11.0</small>
           </div>
         </div>
 
@@ -346,25 +346,43 @@
         <section class="view" id="converter">
           <header class="view-header">
             <div>
-              <p class="eyebrow">Origin export</p>
-              <h1>Convert files to tidy tables</h1>
+              <p class="eyebrow">Batch converter</p>
+              <h1>Convert battery files for Origin</h1>
             </div>
             <div class="action-row">
-              <button class="primary-button" id="exportWorkbookZipBtn" title="Export normalized CSV files">
-                Export CSV pack
+              <button class="primary-button" id="exportWorkbookZipBtn" title="Export CSV and PNG files as ZIP" disabled>
+                Export ZIP
               </button>
             </div>
           </header>
 
+          <label class="drop-zone converter-dropbar" id="converterDropZone">
+            <input id="converterFileInput" type="file" accept=".xlsx,.xls,.csv,.tsv" multiple />
+            <strong>Drop batch files</strong>
+            <span>Neware workbooks or converted tables are queued for CSV + PNG ZIP export</span>
+          </label>
+
           <div class="converter-grid">
             <div class="data-table-wrap">
+              <div class="converter-toolbar">
+                <label>
+                  ZIP label
+                  <input id="converterPrefixInput" placeholder="TS058_SiOx_batch" />
+                </label>
+                <label class="toggle-row">
+                  <input id="converterIncludeRestInput" type="checkbox" checked />
+                  Include resting in V vs t
+                </label>
+              </div>
               <table id="previewTable"></table>
             </div>
             <div class="schema-panel">
-              <h2>Detected tables</h2>
+              <h2>Batch queue</h2>
+              <div class="converter-status" id="converterStatus">Drop files here or use the file picker.</div>
               <div id="schemaList"></div>
             </div>
           </div>
+          <div id="converterRenderHost" class="converter-render-host" aria-hidden="true"></div>
         </section>
 
         <section class="view" id="report">
@@ -582,7 +600,8 @@
     </dialog>
 
     <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
-    <script src="app.js?v=1.10.10"></script>
+    <script src="app.js?v=1.11.0"></script>
   </body>
 </html>
