@@ -4,7 +4,7 @@ const PROFILE_KEY = "batbat.profile.v1";
 const MEMBER_KEY = "batbat.members.v1";
 const VIEW_KEY = "batbat.activeView.v1";
 const CALC_STANDARDS_KEY = "batbat.calculatorStandards.v1";
-const APP_VERSION = "1.11.0";
+const APP_VERSION = "1.11.1";
 const CHANNEL_COLUMNS = 8;
 const CHANNEL_ROWS = 5;
 const ACTIVE_CHANNELS = CHANNEL_COLUMNS * CHANNEL_ROWS;
@@ -3638,19 +3638,62 @@ function repairedRateSummaryFromSteps(stepTable, massG) {
       : null;
   }
 
-  const cycles = logicalCycles.map((_, index) => index + 1);
+  const reconciledCycles = reconcileShiftedRateCycles(logicalCycles);
+  const cycles = reconciledCycles.map((_, index) => index + 1);
   const timeHours = cycles.map((_, index) => {
-    const end = logicalCycles[index]?.endMs ?? -Infinity;
+    const end = reconciledCycles[index]?.endMs ?? -Infinity;
     return Number.isFinite(end) && Number.isFinite(testStart) ? (end - testStart) / 3600000 : index + 1;
   });
   return normalizeRateSummary({
     cycles,
-    charge: logicalCycles.map((item) => item.charge),
-    discharge: logicalCycles.map((item) => item.discharge),
+    charge: reconciledCycles.map((item) => item.charge),
+    discharge: reconciledCycles.map((item) => item.discharge),
     timeHours,
     massG,
-    source: "raw step split cycles",
+    source: "raw step split cycles, capacity-matched",
   });
+}
+
+function reconcileShiftedRateCycles(logicalCycles) {
+  const repaired = [];
+  const nextChargeAfter = (startIndex) => {
+    for (let index = startIndex; index < logicalCycles.length; index += 1) {
+      const charge = logicalCycles[index]?.charge;
+      if (Number.isFinite(charge)) return charge;
+    }
+    return NaN;
+  };
+  const pushChargeOnly = (cycle) => {
+    repaired.push({ charge: cycle.charge, discharge: NaN, endMs: cycle.endMs });
+  };
+  const pushDischargeOnly = (discharge) => {
+    repaired.push({ charge: NaN, discharge: discharge.discharge, endMs: discharge.endMs });
+  };
+
+  logicalCycles.forEach((cycle, index) => {
+    const nextCharge = nextChargeAfter(index + 1);
+    // Keep suspicious half-cycles visible instead of inventing a CE from a clearly better next charge.
+    if (shouldPreferNextRateCharge(cycle.discharge, cycle.charge, nextCharge)) {
+      pushChargeOnly(cycle);
+      pushDischargeOnly(cycle);
+      return;
+    }
+
+    repaired.push(cycle);
+  });
+  return repaired;
+}
+
+function shouldPreferNextRateCharge(discharge, currentCharge, nextCharge) {
+  if (!Number.isFinite(discharge) || !Number.isFinite(currentCharge) || !Number.isFinite(nextCharge)) return false;
+  if (discharge === 0 || currentCharge === 0 || nextCharge === 0) return false;
+  const currentError = ratePairLogError(discharge, currentCharge);
+  const nextError = ratePairLogError(discharge, nextCharge);
+  return nextError < Math.log(1.25) && currentError - nextError > Math.log(1.45);
+}
+
+function ratePairLogError(discharge, charge) {
+  return Math.abs(Math.log(Math.abs(discharge / charge)));
 }
 
 function repairedRateSummaryFromStepCycles(stepTable, cycleColumn, typeColumn, capacityCol, startColumn, endColumn, massG) {
@@ -5106,6 +5149,7 @@ function csvSeriesValueKey(value) {
 }
 
 function csvCellValue(value) {
+  if (typeof value === "number" && !Number.isFinite(value)) return "";
   return value === null || value === undefined ? "" : value;
 }
 
