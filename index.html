@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>BatBat Project</title>
     <link rel="preconnect" href="https://cdn.jsdelivr.net" />
-    <link rel="stylesheet" href="styles.css?v=1.11.0" />
+    <link rel="stylesheet" href="styles.css?v=1.11.1" />
   </head>
   <body>
     <div class="app-shell">
@@ -15,7 +15,7 @@
           <div>
             <strong>BatBat</strong>
             <span>Battery toolkit</span>
-            <small id="appVersion" class="app-version">v1.11.0</small>
+            <small id="appVersion" class="app-version">v1.11.1</small>
           </div>
         </div>
 
@@ -31,6 +31,14 @@
           <button class="nav-tab" data-view="plot">
             <span class="icon">~</span>
             Plot
+          </button>
+          <button class="nav-tab" data-view="anode-free">
+            <span class="icon">Cu</span>
+            Anode Free
+          </button>
+          <button class="nav-tab" data-view="symmetrical">
+            <span class="icon">Zn</span>
+            Symmetrical
           </button>
           <button class="nav-tab" data-view="converter">
             <span class="icon">&lt;&gt;</span>
@@ -343,6 +351,122 @@
           </div>
         </section>
 
+        <section class="view" id="zn">
+          <header class="view-header">
+            <h1 id="znHeading">Anode Free</h1>
+            <div class="action-row">
+              <button type="button" class="ghost-button" id="znRawCsv" disabled>Raw CSV</button>
+              <button type="button" class="primary-button" id="znMetricsCsv" disabled>Metrics CSV</button>
+            </div>
+          </header>
+
+          <label class="drop-zone plot-dropbar" id="znDrop">
+            <strong>Drop or choose Zn data</strong>
+            <span>XLSX, XLS, CSV, TSV</span>
+            <input id="znFiles" type="file" accept=".xlsx,.xls,.csv,.tsv" multiple />
+          </label>
+          <p class="zn-status" id="znImportStatus" role="status"></p>
+
+          <div class="zn-layout">
+            <aside class="zn-controls">
+              <div class="zn-fields">
+                <label>Dataset<select id="znDataset" disabled></select></label>
+                <button type="button" class="ghost-button" id="znRemove" disabled>Remove file</button>
+                <label>Sheet<select id="znSheet" disabled></select></label>
+              </div>
+
+              <details class="advanced-controls" id="znColumns">
+                <summary>Source columns</summary>
+                <div class="zn-fields zn-column-fields">
+                  <label>Elapsed time<select id="znTime"></select></label>
+                  <label>Unit<select id="znTimeUnit">
+                    <option value="">Select unit</option><option value="s">s</option><option value="ms">ms</option>
+                    <option value="min">min</option><option value="h">h</option><option value="d">Excel days</option>
+                    <option value="duration">[days.]hh:mm:ss</option>
+                  </select></label>
+                  <label>Voltage<select id="znVoltage"></select></label>
+                  <label>Unit<select id="znVoltageUnit">
+                    <option value="">Select unit</option><option value="V">V</option><option value="mV">mV</option>
+                  </select></label>
+                  <label>Measured current<select id="znCurrent"></select></label>
+                  <label>Unit<select id="znCurrentUnit">
+                    <option value="">Select unit</option><option value="A">A</option><option value="mA">mA</option><option value="uA">&#181;A</option>
+                  </select></label>
+                  <label>Step ID<select id="znStep"></select></label>
+                  <label>Step type<select id="znType"></select></label>
+                  <label>Device cycle ID<select id="znCycleColumn"></select></label>
+                </div>
+              </details>
+
+              <details class="advanced-controls" open>
+                <summary>Protocol</summary>
+                <div class="zn-fields">
+                  <label>Electrode area [cm&#178;]<input id="znArea" inputmode="decimal" /></label>
+                  <label>Or disc diameter [mm]<input id="znDiameter" inputmode="decimal" /></label>
+                  <label>Electrolyte ID<input id="znElectrolyte" /></label>
+                  <label id="znSubstrateField" hidden>Collector / coating<input id="znSubstrate" /></label>
+                  <label>Rest tolerance [mA]<input id="znZeroMa" inputmode="decimal" /></label>
+                  <label>Max. integration gap [s]<input id="znMaxGap" inputmode="decimal" /></label>
+                  <label id="znStartField">First direction
+                    <select id="znStartSign">
+                      <option value="">First observed</option><option value="1">Positive</option><option value="-1">Negative</option>
+                    </select>
+                  </label>
+                  <label id="znPlatingField" hidden>Plating current sign
+                    <select id="znPlatingSign">
+                      <option value="">Select sign</option><option value="-1">Negative</option><option value="1">Positive</option>
+                    </select>
+                  </label>
+                  <label id="znOrientationField" hidden>Voltage polarity
+                    <select id="znOrientation">
+                      <option value="">Select polarity</option><option value="min">Collector minus Zn</option><option value="max">Zn minus collector</option>
+                    </select>
+                  </label>
+                  <label id="znCutoffField" hidden>Stripping cutoff [mV]<input id="znCutoff" inputmode="decimal" /></label>
+                  <label id="znCutoffToleranceField" hidden>Cutoff tolerance [mV]<input id="znCutoffTolerance" inputmode="decimal" /></label>
+                  <label class="toggle-row" id="znCoatingField" hidden>
+                    <input type="checkbox" id="znCoating" checked /> Coating may be redox-active
+                  </label>
+                </div>
+              </details>
+
+              <details class="advanced-controls">
+                <summary>Measurement windows</summary>
+                <div class="zn-fields">
+                  <label>Plateau start [% of phase]<input id="znPlateauFrom" type="number" min="0" max="99" /></label>
+                  <label>Plateau end [% of phase]<input id="znPlateauTo" type="number" min="1" max="100" /></label>
+                  <label id="znDipWindowField" hidden>Dip search [% of first step]<input id="znDipWindow" type="number" min="1" max="100" /></label>
+                  <label id="znDipThresholdField" hidden>Minimum dip [mV]<input id="znDipThreshold" inputmode="decimal" /></label>
+                  <label id="znCollapseField">Voltage drop review below [mV]<input id="znCollapse" inputmode="decimal" /></label>
+                </div>
+              </details>
+            </aside>
+
+            <div class="zn-stage">
+              <div class="zn-toolbar">
+                <label>Plot<select id="znPlot">
+                  <option value="time">V vs total time</option><option value="capacity">V vs phase capacity</option>
+                  <option value="plateaus">Plateaus vs group</option><option value="polarization">Plateaus vs |j|</option>
+                  <option value="ce" hidden disabled>CE vs group</option>
+                </select></label>
+                <label>Inspect group<select id="znCycle" disabled></select></label>
+                <label>Compare with<select id="znReference" disabled></select></label>
+                <label id="znReferenceCycleField" hidden>Reference group<select id="znReferenceCycle"></select></label>
+              </div>
+              <p class="zn-status" id="znStatus" role="status"></p>
+              <label class="toggle-row zn-focus" id="znFocusField" hidden><input type="checkbox" id="znFocus" /> Zoom to selected group</label>
+              <div id="znPlotCanvas" class="zn-plot" aria-label="Zn cycling plot"></div>
+              <div class="zn-readout" id="znReadout" aria-live="polite"></div>
+              <details class="zn-results" id="znResults">
+                <summary>Cycle metrics</summary>
+                <div class="data-table-wrap zn-table">
+                  <table id="znTable"></table>
+                </div>
+              </details>
+            </div>
+          </div>
+        </section>
+
         <section class="view" id="converter">
           <header class="view-header">
             <div>
@@ -602,6 +726,9 @@
     <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
-    <script src="app.js?v=1.11.0"></script>
+    <script src="zn-analysis.js?v=1.11.1"></script>
+    <script src="zn-source.js?v=1.11.1"></script>
+    <script src="zn-view.js?v=1.11.1"></script>
+    <script src="app.js?v=1.11.1"></script>
   </body>
 </html>

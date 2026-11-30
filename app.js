@@ -244,6 +244,8 @@ const el = {
   copyCyclerLineBtn: document.querySelector("#copyCyclerLineBtn"),
 };
 
+let znView;
+
 function boot() {
   if (el.appVersion) el.appVersion.textContent = `v${APP_VERSION}`;
   state.reservations = loadReservations();
@@ -256,6 +258,7 @@ function boot() {
   bindNavigation();
   bindReservations();
   bindFiles();
+  znView = bindZnView({ xlsx: window.XLSX, repairRange: repairSheetRange, filesFromDropEvent, downloadText, toCsv, safeName });
   bindReports();
   bindCalculator();
   renderMemberList();
@@ -277,8 +280,10 @@ function bindNavigation() {
 }
 
 function switchView(viewId) {
+  if (viewId === "zn") viewId = "anode-free";
+  const znMode = viewId === "anode-free" ? "asymmetric" : viewId === "symmetrical" ? "symmetric" : null;
   el.tabs.forEach((tab) => tab.classList.toggle("active", tab.dataset.view === viewId));
-  el.views.forEach((view) => view.classList.toggle("active", view.id === viewId));
+  el.views.forEach((view) => view.classList.toggle("active", view.id === (znMode ? "zn" : viewId)));
   localStorage.setItem(VIEW_KEY, viewId);
   if (viewId === "plot" && state.datasets.length) {
     window.setTimeout(renderPlot, 60);
@@ -286,6 +291,7 @@ function switchView(viewId) {
   if (viewId === "converter") {
     renderConverterPanel();
   }
+  if (znMode) znView.show(znMode);
 }
 
 function loadReservations() {
@@ -5583,7 +5589,7 @@ function toCsv(rows) {
       row
         .map((value) => {
           const text = value === null || value === undefined ? "" : String(value);
-          return /[",\n;]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+          return /[",\r\n;]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
         })
         .join(","),
     )

@@ -1,0 +1,314 @@
+/* Scientific calculations are independent of Plotly, file parsing, and the rest of BatBat. */
+const ZnAnalysis = (() => {
+  const secondFactors = { ms: 0.001, s: 1, min: 60, h: 3600, d: 86400 };
+  const voltageFactors = { V: 1000, mV: 1 };
+  const currentFactors = { A: 1000, mA: 1, uA: 0.001 };
+
+  function number(value) {
+    if (typeof value === "number") return Number.isFinite(value) ? value : null;
+    const text = String(value ?? "").trim();
+    if (!/^[+-]?(?:\d+(?:[.,]\d+)?|[.,]\d+)(?:e[+-]?\d+)?$/i.test(text)) return null;
+    const parsed = Number(text.replace(",", "."));
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+
+  function seconds(value, unit) {
+    if (unit === "duration") {
+      const match = String(value ?? "").trim().match(/^(?:(\d+)[. ](\d{1,2})|(\d+)):(\d{2}):(\d{2})(?:[.,](\d+))?$/);
+      if (!match) return null;
+      const [, days, dayHours, hours, minutes, secs, fraction = "0"] = match;
+      if (Number(minutes) >= 60 || Number(secs) >= 60 || (days && Number(dayHours) >= 24)) return null;
+      return Number(days || 0) * 86400 + Number(hours || dayHours) * 3600 + Number(minutes) * 60 + Number(secs) + Number(`0.${fraction}`);
+    }
+    return scaled(value, secondFactors[unit]);
+  }
+
+  function scaled(value, factor) {
+    const parsed = number(value);
+    if (parsed === null || !factor) return null;
+    const converted = parsed * factor;
+    return Number.isFinite(converted) ? converted : null;
+  }
+
+  function median(values) {
+    if (!values.length) return null;
+    const sorted = values.slice().sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  }
+
+  function readPoints(records, columns, zeroMa) {
+    let previousTime = null;
+    let missingTime = 0;
+    let missingCurrent = 0;
+    let missingVoltage = 0;
+    const points = records.map(({ cells, row }) => {
+      const t = seconds(cells[columns.time], columns.timeUnit);
+      const v = scaled(cells[columns.voltage], voltageFactors[columns.voltageUnit]);
+      const i = scaled(cells[columns.current], currentFactors[columns.currentUnit]);
+      const step = String(cells[columns.step] ?? "").trim();
+      const type = String(cells[columns.type] ?? "").trim();
+      const cycle = String(cells[columns.cycle] ?? "").trim();
+      const rest = /^(?:rest(?:ing)?|ocv|oce|open[ -]?circuit(?: voltage)?|pause|idle)(?:\b|$)/i.test(type);
+      const activeLabel = /(?:\b(?:cc|cv|chg|dchg|charge|discharge|plating|stripping)\b|(?:dis)?charge$)/i.test(type);
+      const sign = i === null ? null : Math.abs(i) <= zeroMa ? 0 : Math.sign(i);
+      // Disagreement is retained as unknown, not forced into the nearest phase.
+      const kind = t === null || sign === null || (rest && sign !== 0) || (activeLabel && sign === 0)
+        ? "unknown" : sign === 0 ? "rest" : sign;
+      if (t === null) missingTime++;
+      if (i === null) missingCurrent++;
+      if (v === null) missingVoltage++;
+      const backwards = t !== null && (t < 0 || (previousTime !== null && t < previousTime));
+      if (t !== null) previousTime = t;
+      return { t, v, i, step, type, cycle, kind, row, backwards };
+    });
+    return { points, missingTime, missingCurrent, missingVoltage, backwards: points.find((point) => point.backwards) };
+  }
+
+  function splitPhases(points) {
+    const phases = [];
+    for (const point of points) {
+      let phase = phases[phases.length - 1];
+      if (!phase || phase.kind !== point.kind) {
+        phase = { kind: point.kind, points: [], steps: [] };
+        phases.push(phase);
+      }
+      let step = phase.steps[phase.steps.length - 1];
+      if (!step || step.id !== point.step || step.type !== point.type) {
+        step = { id: point.step, type: point.type, points: [] };
+        phase.steps.push(step);
+      }
+      step.points.push(point);
+      phase.points.push(point);
+    }
+    return phases;
+  }
+
+  function measureWindow(phase, options) {
+    const points = phase.points;
+    const first = points[0].t;
+    const duration = points[points.length - 1].t - first;
+    if (!(duration > 0)) return null;
+    const from = first + duration * options.plateauFrom / 100;
+    const to = first + duration * options.plateauTo / 100;
+    const step = phase.steps.find(({ points: samples }) => samples[0].t <= from && samples.at(-1).t >= to);
+    if (!step) return null;
+    const window = step.points.filter(({ t, v }) => t >= from && t <= to && v !== null);
+    if (new Set(window.map(({ t }) => t)).size < 3) return null;
+    if (options.maxGap !== null && window.some(({ t }, index) => index > 0 && t - window[index - 1].t > options.maxGap)) return null;
+    const avgT = window.reduce((sum, p) => sum + (p.t - from), 0) / window.length;
+    const avgV = window.reduce((sum, p) => sum + p.v, 0) / window.length;
+    let covariance = 0;
+    let variance = 0;
+    for (const { t, v } of window) {
+      const dx = (t - from) - avgT;
+      covariance += dx * (v - avgV);
+      variance += dx * dx;
+    }
+    return { from, to, startRow: window[0].row, endRow: window.at(-1).row, count: window.length,
+      voltage: median(window.map(({ v }) => v)), slope: 3600 * covariance / variance };
+  }
+
+  function measureDip(phase, options) {
+    if (!phase.window || options.dipThreshold === null || !options.orientation) return null;
+    const direction = options.orientation === "min" ? 1 : -1;
+    const points = phase.steps[0].points;
+    const start = points[0].t;
+    const end = start + (points.at(-1).t - start) * options.dipWindow / 100;
+    const early = points.filter(({ t, v }) => t <= end && v !== null);
+    let index = 0;
+    for (let k = 1; k < early.length; k++) {
+      if ((early[k].v - early[index].v) * direction < 0) index = k;
+    }
+    const dip = early[index];
+    if (!dip || index === 0 || !(dip.t < phase.window.from)) return null;
+    const depth = (phase.window.voltage - dip.v) * direction;
+    const preceded = early.slice(0, index).some((p) => p.t < dip.t && (p.v - dip.v) * direction >= options.dipThreshold);
+    const followed = early.slice(index + 1).some((p) => p.t > dip.t && (p.v - dip.v) * direction >= options.dipThreshold);
+    return preceded && followed && depth >= options.dipThreshold ? { point: dip, depth } : null;
+  }
+
+  function integrate(phase, maxGap) {
+    const q = [];
+    let total = 0;
+    let covered = 0;
+    let maxInterval = 0;
+    let omitted = 0;
+    let breaks = 0;
+    let previous = null;
+    for (const step of phase.steps) {
+      for (const [index, point] of step.points.entries()) {
+        if (previous) {
+          const dt = point.t - previous.t;
+          maxInterval = Math.max(maxInterval, dt);
+          if (dt > maxGap || index === 0) {
+            omitted += dt;
+            if (dt > 0) q.push(null);
+            if (dt > maxGap) breaks++;
+          } else {
+            total += (Math.abs(point.i) + Math.abs(previous.i)) / 2 * dt / 3600;
+            covered += dt;
+          }
+        }
+        q.push({ point, capacity: total });
+        previous = point;
+      }
+    }
+    return { total, q, covered, maxInterval, omitted, breaks };
+  }
+
+  function cutoffReached(phase, options) {
+    const endpoint = phase.points.at(-1).v;
+    if (endpoint === null || options.cutoff === null || !options.orientation || options.cutoffTolerance === null) return false;
+    return options.orientation === "min"
+      ? endpoint >= options.cutoff - options.cutoffTolerance
+      : endpoint <= options.cutoff + options.cutoffTolerance;
+  }
+
+  function voltageDrop(phase, options) {
+    if (options.collapse === null || options.maxGap === null) return null;
+    for (const step of phase.steps) {
+      let before = null;
+      let previous = null;
+      let run = [];
+      for (const point of step.points) {
+        if (before && (point.t - previous.t > options.maxGap ||
+            Math.abs(point.i - before.i) > 0.02 * Math.abs(before.i))) {
+          before = null;
+          run = [];
+        }
+        if (point.v === null) {
+          before = null;
+          run = [];
+        } else if (Math.abs(point.v) >= 2 * options.collapse) {
+          before = point;
+          run = [];
+        } else if (before && Math.abs(point.v) <= options.collapse &&
+            (!run.length || point.t > run.at(-1).t)) {
+          run.push(point);
+          if (run.length === 3) return run[0];
+        } else if (Math.abs(point.v) > options.collapse) {
+          run = [];
+        }
+        previous = point;
+      }
+    }
+    return null;
+  }
+
+  function analyze(records, columns, options) {
+    const source = readPoints(records, columns, options.zeroMa);
+    const result = { ...source, phases: [], rows: [] };
+    if (source.backwards) return result;
+    const phases = splitPhases(source.points);
+    const firstActive = phases.find((phase) => typeof phase.kind === "number");
+    const firstSign = options.mode === "asymmetric"
+      ? options.platingSign : options.startSign || firstActive?.kind;
+    if (!firstSign) return result;
+    const rows = [];
+    let pending = null;
+    let rest = [];
+    let ambiguous = false;
+    let throughput = 0;
+    let throughputComplete = options.maxGap !== null && phases[0]?.points[0].t === 0;
+
+    function add(first, second, between = [], issue = "") {
+      const cycle = rows.length + 1;
+      for (const phase of [first, second]) {
+        if (phase) phase.cycle = cycle;
+      }
+      let restSeconds = 0;
+      let restGap = false;
+      for (const phase of between) {
+        for (let k = 1; k < phase.points.length; k++) {
+          const dt = phase.points[k].t - phase.points[k - 1].t;
+          if (options.maxGap !== null && dt > options.maxGap) restGap = true;
+          else restSeconds += dt;
+        }
+      }
+      const restStartRow = between[0]?.points[0].row ?? null;
+      const restEndRow = between.at(-1)?.points.at(-1).row ?? null;
+      const restStartTime = between[0]?.points[0].t ?? null;
+      const restEndTime = between.at(-1)?.points.at(-1).t ?? null;
+      const matched = first && second && first.complete && second.complete && !issue && !restGap;
+      const complete = Boolean(matched);
+      const status = issue || (!first || !second ? "Unpaired phase" : !complete ? "Incomplete phase or sampling gap" : "Paired");
+      const ce = options.mode === "asymmetric" && complete && first.capacity?.total > 0 && second.capacity?.total > 0 &&
+        second.reachedCutoff ? 100 * (second.capacity.total / first.capacity.total) : null;
+      rows.push({ cycle, first, second, restSeconds, restStartRow, restEndRow, restStartTime, restEndTime, complete, status, ce,
+        throughput: (second || first).throughput, throughputComplete: (second || first).throughputComplete });
+    }
+
+    for (const [index, phase] of phases.entries()) {
+      const prev = phases[index - 1];
+      const next = phases[index + 1];
+      if (phase.kind === "rest") {
+        if (pending) rest.push(phase);
+        continue;
+      }
+      if (phase.kind === "unknown") {
+        if (pending) add(pending, null, rest, "Unclear step boundary");
+        pending = null;
+        rest = [];
+        ambiguous = false;
+        throughputComplete = false;
+        continue;
+      }
+      const p = phase.points;
+      phase.reachedCutoff = options.mode === "asymmetric" && phase.kind !== firstSign && cutoffReached(phase, options);
+      phase.window = measureWindow(phase, options);
+      phase.dip = options.mode === "asymmetric" && phase.kind === firstSign ? measureDip(phase, options) : null;
+      phase.drop = options.mode === "symmetric" ? voltageDrop(phase, options) : null;
+      phase.capacity = options.maxGap === null ? null : integrate(phase, options.maxGap);
+      phase.current = median(p.map(({ i }) => i));
+      phase.minCurrent = p.reduce((value, { i }) => Math.min(value, Math.abs(i)), Infinity);
+      phase.maxCurrent = p.reduce((value, { i }) => Math.max(value, Math.abs(i)), 0);
+      const before = prev?.points.at(-1);
+      const after = next?.points[0];
+      phase.beforeGap = before?.t == null ? null : p[0].t - before.t;
+      phase.afterGap = after?.t == null ? null : after.t - p.at(-1).t;
+      const startKnown = prev ? prev.kind !== "unknown" : p[0].t === 0;
+      const endKnown = next ? next.kind !== "unknown" : phase.reachedCutoff;
+      const gaps = phase.capacity && (phase.capacity.breaks || phase.beforeGap > options.maxGap || phase.afterGap > options.maxGap);
+      phase.complete = startKnown && endKnown && p.at(-1).t > p[0].t && !gaps;
+      // Do not assume that charge continued between the last and first observations of two instrument steps.
+      phase.unobserved = (phase.capacity?.omitted ?? 0) + (phase.beforeGap ?? 0) + (phase.afterGap ?? 0);
+      throughput += phase.capacity?.total ?? 0;
+      if (!phase.complete || phase.unobserved > 0) throughputComplete = false;
+      phase.throughput = options.maxGap === null ? null : throughput;
+      phase.throughputComplete = throughputComplete;
+      if (phase.kind === firstSign) {
+        if (pending) {
+          add(pending, null, rest, "Repeated direction before reversal");
+          ambiguous = true;
+        }
+        pending = phase;
+      } else {
+        add(pending, phase, rest, ambiguous ? "Ambiguous phase pairing" : "");
+        pending = null;
+        ambiguous = false;
+      }
+      rest = [];
+    }
+    if (pending) add(pending, null, rest);
+    return { ...result, phases, rows, firstSign };
+  }
+
+  function compareRest(test, reference, settings, baseline) {
+    if (!test || !reference || test.ce === null || reference.ce === null || !(test.restSeconds > 0) ||
+        reference.restStartRow !== null || !settings.area || !baseline.area) return null;
+    if (!settings.electrolyte || !settings.substrate || settings.electrolyte !== baseline.electrolyte ||
+        settings.substrate !== baseline.substrate || settings.cutoff !== baseline.cutoff ||
+        settings.cutoffTolerance !== baseline.cutoffTolerance || settings.orientation !== baseline.orientation ||
+        settings.zeroMa !== baseline.zeroMa || settings.coating !== baseline.coating ||
+        settings.maxGap !== baseline.maxGap) return null;
+    const comparable = (a, b) => Math.abs(a - b) <= 0.02 * Math.max(Math.abs(a), Math.abs(b));
+    const pairs = [[test.first, reference.first], [test.second, reference.second]];
+    if (!pairs.every(([a, b]) => [a.minCurrent, a.maxCurrent].every((current, index) =>
+      comparable(current / settings.area, [b.minCurrent, b.maxCurrent][index] / baseline.area)))) return null;
+    if (!comparable(test.first.capacity.total / settings.area, reference.first.capacity.total / baseline.area)) return null;
+    return reference.ce - test.ce;
+  }
+
+  return { analyze, compareRest, number, seconds };
+})();
