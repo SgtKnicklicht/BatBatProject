@@ -2083,6 +2083,38 @@ input[type="color"]:disabled {
   gap: 12px;
 }
 
+.zn-compare-actions,
+.zn-compare-list {
+  margin-top: 10px;
+}
+
+.zn-compare-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.zn-compare-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
+  gap: 6px 16px;
+  max-height: 230px;
+  overflow: auto;
+}
+
+.zn-compare-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px;
+  align-items: center;
+}
+
+.zn-compare-row .toggle-row {
+  min-width: 0;
+  text-transform: none;
+  overflow-wrap: anywhere;
+}
+
 .zn-status {
   color: var(--muted);
   font-size: 0.85rem;

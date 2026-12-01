@@ -22,6 +22,35 @@ const plating = step(0, -3.6, [-12, -60, -12, ...flat(-10, 8)], "P");
 const strip = (t = 10, end = 100) => step(t, 3.24, [...flat(12, 10), end], "S");
 const close = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-10, `${actual} vs ${expected}`);
 
+const automatic = { maxGap: null, plateauMethod: "auto", plateauFrom: 10, plateauTo: 90, plateauDrift: 5 };
+
+test("stable segment search excludes a nucleation transient and late polarization", () => {
+  const voltages = Array.from({ length: 201 }, (_, t) => t < 80 ? -100 + t : t < 155 ? -20 : -20 - (t - 155));
+  const record = step(0, -0.77, voltages, "P");
+  const [phase] = analyze(record, automatic).phases;
+  assert.equal(phase.window.voltage, -20);
+  assert.equal(phase.window.spread, 0);
+  assert.equal(phase.window.slope, 0);
+  assert.ok(phase.window.from >= 80 && phase.window.to <= 155);
+  assert.ok(phase.window.to - phase.window.from >= 35);
+});
+
+test("stable segment search withholds values on ramps, changing current, or insufficient continuous coverage", () => {
+  const ramp = flat(0, 201).map((_, i) => i * 0.6);
+  assert.equal(analyze(step(0, -1, ramp, "P"), automatic).phases[0].window, null);
+  const steady = step(0, -1, flat(-20, 201), "P");
+  const changing = steady.map(([t, v, , ...meta]) => [t, v, -1 - t / 50, ...meta]);
+  assert.equal(analyze(changing, automatic).phases[0].window, null);
+  const missing = steady.filter(([t]) => t % 30 < 23);
+  assert.equal(zn.cadenceLimit(missing.map(([t]) => ({ t }))), 5);
+  assert.equal(analyze(missing, automatic).phases[0].window, null);
+  const invalid = steady.map(([t, v, ...meta]) => [t, t % 25 ? v : null, ...meta]);
+  assert.equal(analyze(invalid, automatic).phases[0].window, null);
+  const extraStep = steady.map(([t, v, i, , ...meta]) => [t, v, i, Math.floor(t / 30), ...meta]);
+  assert.equal(analyze(extraStep, automatic).phases[0].window, null);
+  assert.equal(analyze(step(0, -1, ramp, "P"), { plateauMethod: "fixed" }).phases[0].window.method, "Fixed time window");
+});
+
 test("symmetric phases pair by observed direction, retain device IDs and never invent CE", () => {
   const positive = step(0, 3.6, flat(20), "1", "CC Chg", "4");
   const pause = step(10, 0, flat(0, 3), "2");

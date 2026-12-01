@@ -37,6 +37,18 @@ const ZnAnalysis = (() => {
     return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
   }
 
+  function cadenceLimit(points) {
+    const intervals = [];
+    const stride = Math.max(1, Math.floor(points.length / 4096));
+    for (let k = 1; k < points.length; k += stride) {
+      const { t } = points[k - 1];
+      const next = points[k].t;
+      if (t !== null && next !== null && next > t) intervals.push(next - t);
+    }
+    // Plot continuity and plateau coverage use observed cadence, not a charge integration assumption.
+    return intervals.length >= 3 ? 5 * median(intervals) : null;
+  }
+
   function readPoints(records, columns, zeroMa) {
     let previousTime = null;
     let missingTime = 0;
@@ -67,10 +79,10 @@ const ZnAnalysis = (() => {
 
   function splitPhases(points) {
     const phases = [];
-    for (const point of points) {
+    for (const [index, point] of points.entries()) {
       let phase = phases[phases.length - 1];
       if (!phase || phase.kind !== point.kind) {
-        phase = { kind: point.kind, points: [], steps: [] };
+        phase = { kind: point.kind, points: [], steps: [], startIndex: index };
         phases.push(phase);
       }
       let step = phase.steps[phase.steps.length - 1];
@@ -80,6 +92,7 @@ const ZnAnalysis = (() => {
       }
       step.points.push(point);
       phase.points.push(point);
+      phase.endIndex = index;
     }
     return phases;
   }
@@ -96,17 +109,85 @@ const ZnAnalysis = (() => {
     const window = step.points.filter(({ t, v }) => t >= from && t <= to && v !== null);
     if (new Set(window.map(({ t }) => t)).size < 3) return null;
     if (options.maxGap !== null && window.some(({ t }, index) => index > 0 && t - window[index - 1].t > options.maxGap)) return null;
-    const avgT = window.reduce((sum, p) => sum + (p.t - from), 0) / window.length;
-    const avgV = window.reduce((sum, p) => sum + p.v, 0) / window.length;
+    return { from, to, startRow: window[0].row, endRow: window.at(-1).row, count: window.length,
+      voltage: median(window.map(({ v }) => v)), slope: slope(window, from), method: "Fixed time window" };
+  }
+
+  function slope(points, from) {
+    const avgT = points.reduce((sum, p) => sum + (p.t - from), 0) / points.length;
+    const avgV = points.reduce((sum, p) => sum + p.v, 0) / points.length;
     let covariance = 0;
     let variance = 0;
-    for (const { t, v } of window) {
+    for (const { t, v } of points) {
       const dx = (t - from) - avgT;
       covariance += dx * (v - avgV);
       variance += dx * dx;
     }
-    return { from, to, startRow: window[0].row, endRow: window.at(-1).row, count: window.length,
-      voltage: median(window.map(({ v }) => v)), slope: 3600 * covariance / variance };
+    return 3600 * covariance / variance;
+  }
+
+  function findPlateau(phase, options) {
+    const start = phase.points[0].t;
+    const duration = phase.points.at(-1).t - start;
+    if (!(duration > 0)) return null;
+    const limit = options.plateauDrift;
+    const binCount = 40;
+    const width = duration / binCount;
+    const windowBins = 8; // A plateau must occupy about one fifth of the observed phase.
+    const lower = start + duration * options.plateauFrom / 100;
+    const upper = start + duration * options.plateauTo / 100;
+    let best = null;
+    for (const { points } of phase.steps) {
+      const gap = options.maxGap ?? cadenceLimit(points);
+      if (gap === null) continue;
+      const bins = Array.from({ length: binCount }, () => null);
+      let run = 0;
+      let previous = null;
+      for (const p of points) {
+        if (p.t < lower || p.t > upper) continue;
+        if (p.v === null || (previous && p.t - previous.t > gap)) run++;
+        previous = p;
+        if (p.v === null) continue;
+        const index = Math.min(binCount - 1, Math.floor((p.t - start) / width));
+        const bin = bins[index] ??= { first: p, last: p, run, voltages: [], minI: Infinity, maxI: 0 };
+        bin.invalid ||= bin.run !== run;
+        bin.last = p;
+        bin.voltages.push(p.v);
+        bin.minI = Math.min(bin.minI, Math.abs(p.i));
+        bin.maxI = Math.max(bin.maxI, Math.abs(p.i));
+      }
+      for (const bin of bins) {
+        if (!bin) continue;
+        const sorted = bin.voltages.sort((a, b) => a - b);
+        bin.count = sorted.length;
+        bin.lo = sorted[Math.floor((sorted.length - 1) * 0.1)];
+        bin.hi = sorted[Math.ceil((sorted.length - 1) * 0.9)];
+        const mid = Math.floor(sorted.length / 2);
+        bin.v = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+        bin.t = (bin.first.t + bin.last.t) / 2;
+      }
+      for (let k = 0; k + windowBins <= binCount; k++) {
+        const candidate = bins.slice(k, k + windowBins);
+        const first = candidate[0];
+        if (!first || candidate.some((bin) => !bin || bin.invalid || bin.run !== first.run)) continue;
+        const last = candidate.at(-1);
+        if (last.last.t - first.first.t < 0.175 * duration) continue;
+        const minI = Math.min(...candidate.map(({ minI }) => minI));
+        const maxI = Math.max(...candidate.map(({ maxI }) => maxI));
+        if (maxI - minI > 0.05 * maxI) continue;
+        const spread = Math.max(...candidate.map(({ hi }) => hi)) - Math.min(...candidate.map(({ lo }) => lo));
+        if (spread > limit) continue;
+        const from = first.first.t;
+        const to = last.last.t;
+        // Near ties favor a central window over an endpoint transient.
+        const score = spread + 0.1 * limit * Math.abs((from + to) / 2 - start - duration / 2) / duration;
+        if (best && score >= best.score) continue;
+        best = { from, to, score, spread, startRow: first.first.row, endRow: last.last.row,
+          count: candidate.reduce((n, bin) => n + bin.count, 0),
+          voltage: median(candidate.map(({ v }) => v)), slope: slope(candidate, from), method: "Auto stable" };
+      }
+    }
+    return best;
   }
 
   function measureDip(phase, options) {
@@ -256,7 +337,7 @@ const ZnAnalysis = (() => {
       }
       const p = phase.points;
       phase.reachedCutoff = options.mode === "asymmetric" && phase.kind !== firstSign && cutoffReached(phase, options);
-      phase.window = measureWindow(phase, options);
+      phase.window = options.plateauMethod === "auto" ? findPlateau(phase, options) : measureWindow(phase, options);
       phase.dip = options.mode === "asymmetric" && phase.kind === firstSign ? measureDip(phase, options) : null;
       phase.drop = options.mode === "symmetric" ? voltageDrop(phase, options) : null;
       phase.capacity = options.maxGap === null ? null : integrate(phase, options.maxGap);
@@ -310,5 +391,5 @@ const ZnAnalysis = (() => {
     return reference.ce - test.ce;
   }
 
-  return { analyze, compareRest, number, seconds };
+  return { analyze, compareRest, number, seconds, cadenceLimit };
 })();

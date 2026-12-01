@@ -1,4 +1,8 @@
 const ZnSource = (() => {
+  const workerUrl = typeof document === "undefined" || !document.currentScript ? null : (() => {
+    const source = new URL(document.currentScript.src);
+    return new URL(`zn-import-worker.js${source.search}`, source);
+  })();
   function csvRecords(text, delimiter) {
     const records = [];
     let cells = [];
@@ -72,10 +76,10 @@ const ZnSource = (() => {
   }
 
   function readWorkbook(buffer, xlsx, repairRange) {
-    const workbook = xlsx.read(buffer, { type: "array", raw: true, cellDates: false });
+    const workbook = xlsx.read(buffer, { type: "array", dense: true, cellDates: false, cellText: false, cellHTML: false });
     return workbook.SheetNames.map((name) => {
       const sheet = workbook.Sheets[name];
-      repairRange(sheet);
+      if (!Array.isArray(sheet)) repairRange?.(sheet);
       if (!sheet["!ref"]) return null;
       const offset = xlsx.utils.decode_range(sheet["!ref"]).s.r;
       const values = xlsx.utils.sheet_to_json(sheet, { header: 1, defval: null, raw: true, blankrows: true });
@@ -86,6 +90,19 @@ const ZnSource = (() => {
   async function read(file, xlsx, repairRange) {
     if (/\.xlsx?$/i.test(file.name)) {
       if (!xlsx) throw new Error("Excel reader unavailable.");
+      if (/\.xlsx$/i.test(file.name) && file.size > 16 * 1024 ** 2 && workerUrl && /^https?:$/.test(workerUrl.protocol)) {
+        return new Promise((resolve, reject) => {
+          const worker = new Worker(workerUrl);
+          const finish = (callback, value) => {
+            worker.terminate();
+            callback(value);
+          };
+          worker.onmessage = ({ data }) => data.error ? finish(reject, new Error(data.error)) : finish(resolve, data.tables);
+          worker.onerror = (error) => finish(reject, new Error(error.message || "Workbook reader failed."));
+          worker.onmessageerror = () => finish(reject, new Error("Could not receive the parsed workbook."));
+          worker.postMessage(file);
+        });
+      }
       return readWorkbook(await file.arrayBuffer(), xlsx, repairRange);
     }
     if (!/\.(csv|tsv)$/i.test(file.name)) throw new Error("Unsupported file type.");

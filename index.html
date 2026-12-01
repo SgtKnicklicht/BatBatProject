@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>BatBat Project</title>
     <link rel="preconnect" href="https://cdn.jsdelivr.net" />
-    <link rel="stylesheet" href="styles.css?v=1.11.1" />
+    <link rel="stylesheet" href="styles.css?v=1.12.0" />
   </head>
   <body>
     <div class="app-shell">
@@ -15,7 +15,7 @@
           <div>
             <strong>BatBat</strong>
             <span>Battery toolkit</span>
-            <small id="appVersion" class="app-version">v1.11.1</small>
+            <small id="appVersion" class="app-version">v1.12.0</small>
           </div>
         </div>
 
@@ -356,6 +356,7 @@
             <h1 id="znHeading">Anode Free</h1>
             <div class="action-row">
               <button type="button" class="ghost-button" id="znRawCsv" disabled>Raw CSV</button>
+              <button type="button" class="ghost-button" id="znOverlayCsv" hidden disabled>Overlay CSV</button>
               <button type="button" class="primary-button" id="znMetricsCsv" disabled>Metrics CSV</button>
             </div>
           </header>
@@ -372,11 +373,12 @@
               <div class="zn-fields">
                 <label>Dataset<select id="znDataset" disabled></select></label>
                 <button type="button" class="ghost-button" id="znRemove" disabled>Remove file</button>
-                <label>Sheet<select id="znSheet" disabled></select></label>
+                <label>Cell label<input id="znCellLabel" /></label>
               </div>
 
-              <details class="advanced-controls" id="znColumns">
-                <summary>Source columns</summary>
+              <details class="advanced-controls" id="znColumns" hidden>
+                <summary>Import mapping</summary>
+                <label>Sheet<select id="znSheet" disabled></select></label>
                 <div class="zn-fields zn-column-fields">
                   <label>Elapsed time<select id="znTime"></select></label>
                   <label>Unit<select id="znTimeUnit">
@@ -433,8 +435,12 @@
               <details class="advanced-controls">
                 <summary>Measurement windows</summary>
                 <div class="zn-fields">
-                  <label>Plateau start [% of phase]<input id="znPlateauFrom" type="number" min="0" max="99" /></label>
-                  <label>Plateau end [% of phase]<input id="znPlateauTo" type="number" min="1" max="100" /></label>
+                  <label>Plateau method<select id="znPlateauMethod">
+                    <option value="auto">Auto stable segment</option><option value="fixed">Fixed window median</option>
+                  </select></label>
+                  <label>Window start [% of phase]<input id="znPlateauFrom" type="number" min="0" max="99" /></label>
+                  <label>Window end [% of phase]<input id="znPlateauTo" type="number" min="1" max="100" /></label>
+                  <label id="znPlateauDriftField">Maximum voltage spread [mV]<input id="znPlateauDrift" inputmode="decimal" /></label>
                   <label id="znDipWindowField" hidden>Dip search [% of first step]<input id="znDipWindow" type="number" min="1" max="100" /></label>
                   <label id="znDipThresholdField" hidden>Minimum dip [mV]<input id="znDipThreshold" inputmode="decimal" /></label>
                   <label id="znCollapseField">Voltage drop review below [mV]<input id="znCollapse" inputmode="decimal" /></label>
@@ -446,13 +452,22 @@
               <div class="zn-toolbar">
                 <label>Plot<select id="znPlot">
                   <option value="time">V vs total time</option><option value="capacity">V vs phase capacity</option>
+                  <option value="overlay">Overlay cycles (V vs relative time)</option>
                   <option value="plateaus">Plateaus vs group</option><option value="polarization">Plateaus vs |j|</option>
                   <option value="ce" hidden disabled>CE vs group</option>
                 </select></label>
                 <label>Inspect group<select id="znCycle" disabled></select></label>
-                <label>Compare with<select id="znReference" disabled></select></label>
+                <label id="znReferenceField">No-rest reference<select id="znReference" disabled></select></label>
                 <label id="znReferenceCycleField" hidden>Reference group<select id="znReferenceCycle"></select></label>
               </div>
+              <details class="advanced-controls zn-comparison" id="znComparison" hidden>
+                <summary id="znComparisonSummary">Compare cells</summary>
+                <div class="zn-compare-actions">
+                  <button type="button" class="ghost-button" id="znCompareAll">Select all</button>
+                  <button type="button" class="ghost-button" id="znCompareNone">Clear</button>
+                </div>
+                <div id="znCompareList" class="zn-compare-list"></div>
+              </details>
               <p class="zn-status" id="znStatus" role="status"></p>
               <label class="toggle-row zn-focus" id="znFocusField" hidden><input type="checkbox" id="znFocus" /> Zoom to selected group</label>
               <div id="znPlotCanvas" class="zn-plot" aria-label="Zn cycling plot"></div>
@@ -726,9 +741,9 @@
     <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
-    <script src="zn-analysis.js?v=1.11.1"></script>
-    <script src="zn-source.js?v=1.11.1"></script>
-    <script src="zn-view.js?v=1.11.1"></script>
-    <script src="app.js?v=1.11.1"></script>
+    <script src="zn-analysis.js?v=1.12.0"></script>
+    <script src="zn-source.js?v=1.12.0"></script>
+    <script src="zn-view.js?v=1.12.0"></script>
+    <script src="app.js?v=1.12.0"></script>
   </body>
 </html>
