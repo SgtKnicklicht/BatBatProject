@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>BatBat Project</title>
     <link rel="preconnect" href="https://cdn.jsdelivr.net" />
-    <link rel="stylesheet" href="styles.css?v=1.12.0" />
+    <link rel="stylesheet" href="styles.css?v=1.12.1" />
   </head>
   <body>
     <div class="app-shell">
@@ -15,7 +15,7 @@
           <div>
             <strong>BatBat</strong>
             <span>Battery toolkit</span>
-            <small id="appVersion" class="app-version">v1.12.0</small>
+            <small id="appVersion" class="app-version">v1.12.1</small>
           </div>
         </div>
 
@@ -461,8 +461,10 @@
                 <label id="znReferenceCycleField" hidden>Reference group<select id="znReferenceCycle"></select></label>
               </div>
               <details class="advanced-controls zn-comparison" id="znComparison" hidden>
-                <summary id="znComparisonSummary">Compare cells</summary>
+                <summary id="znComparisonSummary">Compare datasets</summary>
                 <div class="zn-compare-actions">
+                  <button type="button" class="ghost-button" id="znCompareCycles">Overlay cycles</button>
+                  <button type="button" class="ghost-button" id="znCompareTime">Compare total time</button>
                   <button type="button" class="ghost-button" id="znCompareAll">Select all</button>
                   <button type="button" class="ghost-button" id="znCompareNone">Clear</button>
                 </div>
@@ -741,9 +743,9 @@
     <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
-    <script src="zn-analysis.js?v=1.12.0"></script>
-    <script src="zn-source.js?v=1.12.0"></script>
-    <script src="zn-view.js?v=1.12.0"></script>
-    <script src="app.js?v=1.12.0"></script>
+    <script src="zn-analysis.js?v=1.12.1"></script>
+    <script src="zn-source.js?v=1.12.1"></script>
+    <script src="zn-view.js?v=1.12.1"></script>
+    <script src="app.js?v=1.12.1"></script>
   </body>
 </html>

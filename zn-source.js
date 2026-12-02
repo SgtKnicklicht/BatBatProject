@@ -90,24 +90,138 @@ const ZnSource = (() => {
   async function read(file, xlsx, repairRange) {
     if (/\.xlsx?$/i.test(file.name)) {
       if (!xlsx) throw new Error("Excel reader unavailable.");
-      if (/\.xlsx$/i.test(file.name) && file.size > 16 * 1024 ** 2 && workerUrl && /^https?:$/.test(workerUrl.protocol)) {
-        return new Promise((resolve, reject) => {
-          const worker = new Worker(workerUrl);
-          const finish = (callback, value) => {
-            worker.terminate();
-            callback(value);
-          };
-          worker.onmessage = ({ data }) => data.error ? finish(reject, new Error(data.error)) : finish(resolve, data.tables);
-          worker.onerror = (error) => finish(reject, new Error(error.message || "Workbook reader failed."));
-          worker.onmessageerror = () => finish(reject, new Error("Could not receive the parsed workbook."));
-          worker.postMessage(file);
-        });
-      }
       return readWorkbook(await file.arrayBuffer(), xlsx, repairRange);
     }
     if (!/\.(csv|tsv)$/i.test(file.name)) throw new Error("Unsupported file type.");
     const parsed = table("Data", fromText(await file.text(), /\.tsv$/i.test(file.name)));
     return parsed ? [parsed] : [];
+  }
+
+  function csvBlob(table) {
+    const cell = (value) => {
+      const text = String(value ?? "");
+      return /[",\r\n;]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+    };
+    const chunks = [];
+    let lines = [["Source row", ...table.headers].map(cell).join(",")];
+    for (const { row, cells } of table.records) {
+      lines.push([row, ...Array.from({ length: table.headers.length }, (_, k) => cells[k])].map(cell).join(","));
+      if (lines.length === 8192) {
+        chunks.push(lines.join("\n") + "\n");
+        lines = [];
+      }
+    }
+    chunks.push(lines.join("\n"));
+    return new Blob(chunks, { type: "text/csv;charset=utf-8" });
+  }
+
+  function summary(tables) {
+    return tables.map((table) => ({ name: table.name, headers: table.headers, mapping: mapping(table) }));
+  }
+
+  function workerClient() {
+    const worker = new Worker(workerUrl);
+    const pending = new Map();
+    let next = 0;
+    let stopped = false;
+    const close = (message = "Workbook was closed.") => {
+      worker.terminate();
+      stopped = true;
+      for (const { reject } of pending.values()) reject(new Error(message));
+      pending.clear();
+    };
+    worker.onmessage = ({ data: { id, error, value } }) => {
+      const task = pending.get(id);
+      pending.delete(id);
+      if (error) task?.reject(new Error(error));
+      else task?.resolve(value);
+    };
+    worker.onerror = ({ message }) => close(message || "Workbook worker failed.");
+    worker.onmessageerror = () => close("Could not receive workbook data.");
+    const call = (action, params) => new Promise((resolve, reject) => {
+      if (stopped) return reject(new Error("Workbook worker is no longer available. Reimport to continue."));
+      const id = ++next;
+      pending.set(id, { resolve, reject });
+      worker.postMessage({ id, action, params });
+    });
+    return { call, close };
+  }
+
+  let parseQueue = Promise.resolve();
+
+  async function borrowWorkbook(file) {
+    const previous = parseQueue;
+    let unlock;
+    parseQueue = new Promise((resolve) => { unlock = resolve; });
+    await previous;
+    let client;
+    function release() {
+      client?.close();
+      unlock();
+    }
+    try {
+      client = workerClient();
+      const tables = await client.call("open", [file]);
+      return { tables, call: client.call, release };
+    } catch (error) {
+      release();
+      throw error;
+    }
+  }
+
+  async function open(file, xlsx, repairRange) {
+    if (file.size < 4 * 1024 ** 2 || !workerUrl || !/^https?:$/.test(workerUrl.protocol) || typeof Worker !== "function") {
+      const tables = await read(file, xlsx, repairRange);
+      return { tables: summary(tables),
+        analyze: (sheet, columns, settings) => ZnAnalysis.displayResult(ZnAnalysis.analyze(tables[sheet].records, columns, settings)).summary,
+        rawCsv: (sheet) => csvBlob(tables[sheet]), release() {}, close() {} };
+    }
+    // Expanded XLSX cells exist only during one import. Normalized columns survive in compact buffers.
+    let parsed = await borrowWorkbook(file);
+    const { tables } = parsed;
+    let prepared = null;
+    let closed = false;
+    let analyses = Promise.resolve();
+    function release() {
+      parsed?.release();
+      parsed = null;
+    }
+    function analyze(sheet, columns, settings) {
+      const key = JSON.stringify([sheet, columns]);
+      const next = analyses.then(async () => {
+        if (closed) throw new Error("Workbook was closed.");
+        if (prepared?.key === key) {
+          const worker = workerClient();
+          try {
+            const result = await worker.call("reanalyze", [prepared.data, settings]);
+            prepared.data.series = result.series;
+            return result;
+          } finally {
+            worker.close();
+          }
+        }
+        const workbook = parsed || await borrowWorkbook(file);
+        parsed = null;
+        try {
+          const { summary: result, input } = await workbook.call("analyze", [sheet, columns, settings]);
+          prepared = { key, data: { series: result.series, input } };
+          return result;
+        } finally {
+          workbook.release();
+        }
+      });
+      analyses = next.catch(() => {});
+      return next;
+    }
+    async function rawCsv(sheet) {
+      const workbook = await borrowWorkbook(file);
+      try {
+        return await workbook.call("csv", [sheet]);
+      } finally {
+        workbook.release();
+      }
+    }
+    return { tables, analyze, rawCsv, release, close() { closed = true; release(); prepared = null; } };
   }
 
   function mapping(table) {
@@ -141,5 +255,5 @@ const ZnSource = (() => {
     };
   }
 
-  return { read, table, fromText, readWorkbook, mapping };
+  return { open, read, table, fromText, readWorkbook, mapping, summary, csvBlob };
 })();

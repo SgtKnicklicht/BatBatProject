@@ -25,6 +25,7 @@ async function main() {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 }, acceptDownloads: true });
     const errors = [];
     page.on("pageerror", (error) => errors.push(error.message));
+    page.on("crash", () => process.stderr.write("Browser page crashed during the test.\n"));
     if (assetDir) {
       await page.context().route(/^https:\/\/cdn\.jsdelivr\.net\/npm\/(?:xlsx|plotly\.js-dist-min)@/, (route) =>
         route.fulfill({ contentType: "application/javascript", path: join(assetDir,
@@ -98,8 +99,8 @@ async function main() {
     assert.equal(await page.locator("#znDataset option").count(), 3);
     assert.ok(!(await page.locator("#znColumns").isVisible()));
     assert.ok(!(await page.locator("#znReference").isVisible()));
-    await page.selectOption("#znPlot", "overlay");
-    await page.click("#znCompareAll");
+    assert.equal(await page.locator("#znPlot").inputValue(), "overlay");
+    await page.locator("#znComparisonSummary").click();
     assert.equal(await page.locator('#znCompareList select[aria-label="Group for reference-1.csv"]').inputValue(), "");
     await page.selectOption('#znCompareList select[aria-label="Group for reference-2.csv"]', "2");
     await page.waitForFunction(() => {
@@ -113,6 +114,12 @@ async function main() {
     assert.ok(csvRows[0][4].includes("reference-2.csv #2"));
     assert.equal(csvRows[1][0], "0");
     assert.ok(!((await download("#znMetricsCsv")).includes("Source row")));
+    await page.click("#znCompareTime");
+    await page.waitForFunction(() => {
+      const { data, layout } = document.getElementById("znPlotCanvas");
+      return layout?.xaxis.title.text.includes("Total elapsed") && data?.length === 3 &&
+        data[2].name === "reference-2.csv";
+    });
     await page.selectOption("#znPlot", "plateaus");
     await page.locator('[data-view="anode-free"]').click();
     assert.ok(await page.getByRole("heading", { name: "Anode Free" }).isVisible());
@@ -150,20 +157,59 @@ async function main() {
       await page.setViewportSize({ width: 1400, height: 900 });
       await page.locator('[data-view="symmetrical"]').click();
       await page.reload();
-      await page.locator("#znFiles").setInputFiles(paths);
+      await page.locator("#znFiles").setInputFiles(paths.slice(0, 1));
+      await page.waitForFunction(() => document.getElementById("znImportStatus").textContent.startsWith("Reading"));
+      await page.locator("#znFiles").setInputFiles(paths.slice(1));
+      await page.waitForFunction(() => document.getElementById("znDataset").options.length >= 2, null, { timeout: 180000 });
+      await page.waitForFunction(() => document.getElementById("znPlotCanvas").data?.length >= 2);
       await page.waitForFunction(() => !document.getElementById("znImportStatus").textContent.startsWith("Reading"), null, { timeout: 420000 });
       assert.equal(await page.locator("#znDataset option").count(), 6, await page.locator("#znImportStatus").textContent());
       assert.ok(!(await page.locator("#znColumns").isVisible()));
-      await page.waitForFunction(() => document.getElementById("znPlotCanvas").data?.[0]?.mode === "lines");
-      await page.selectOption("#znPlot", "overlay");
+      assert.equal(await page.locator("#znPlot").inputValue(), "overlay");
+      await page.waitForFunction(() => document.getElementById("znPlotCanvas").data?.length === 4);
+      const timings = await page.locator("#znPlotCanvas").evaluate(async (plot) => {
+        const cycle = document.getElementById("znCycle");
+        const timings = [];
+        for (const id of ["2", "6", "5", "1"]) {
+          const begin = performance.now();
+          const painted = new Promise((resolve, reject) => {
+            const timeout = setTimeout(() => reject(new Error(`Group ${id} did not reach the plot`)), 4000);
+            const read = () => {
+              if (!plot.data?.every(({ name }) => name.endsWith(`#${id}`))) return requestAnimationFrame(read);
+              clearTimeout(timeout);
+              resolve(Math.round(performance.now() - begin));
+            };
+            requestAnimationFrame(read);
+          });
+          cycle.value = id;
+          cycle.dispatchEvent(new Event("change"));
+          timings.push(await painted);
+        }
+        return timings;
+      }, null, { timeout: 8000 });
+      assert.ok(timings.every((ms) => ms < 500), `Slow cycle switches: ${timings.join(", ")} ms`);
+      await page.locator("#znPlotCanvas").evaluate((plot) => Plotly.relayout(plot, { "xaxis.range": [0.2, 0.3] }));
+      await page.waitForFunction(() => {
+        const { data } = document.getElementById("znPlotCanvas");
+        return data?.length === 4 && data.every(({ x }) => x[0] > 0.19 && x[0] <= 0.2 && x.at(-1) >= 0.3 && x.length > 350);
+      });
+      await page.locator("#znComparisonSummary").click();
+      await page.click("#znCompareTime");
+      await page.waitForFunction(() => {
+        const { data, layout } = document.getElementById("znPlotCanvas");
+        return layout?.xaxis.title.text.includes("Total elapsed") && data?.length === 4;
+      });
+      await page.click("#znCompareCycles");
       await page.click("#znCompareAll");
       await page.waitForFunction(() => document.getElementById("znPlotCanvas").data?.length === 6, null, { timeout: 120000 });
       assert.ok(!(await page.locator("#znStatus").textContent()).includes("unavailable"));
       assert.ok((await page.locator("#znReadout").textContent()).includes("Spread "));
       const curves = await page.locator("#znPlotCanvas").evaluate(({ data }) =>
         data.map(({ name, x, y }) => ({ name, count: x.length, start: x[0], min: Math.min(...y), max: Math.max(...y) })));
-      assert.ok(curves.every(({ start, count, min, max }) => start === 0 && count > 10000 && min < 0 && max > 0));
-      assert.equal(source.fromText(await download("#znOverlayCsv"), false)[0].cells.length, 12);
+      assert.ok(curves.every(({ start, count, min, max }) => start === 0 && count < 4000 && min < 0 && max > 0));
+      const exported = source.fromText(await download("#znOverlayCsv"), false);
+      assert.equal(exported[0].cells.length, 12);
+      assert.equal(exported.length, 14464);
       const png = await page.locator("#znPlotCanvas").evaluate((plot) => Plotly.toImage(plot, { format: "png" }).then((data) => data.length));
       assert.ok(png > 20000, "Overlay PNG is missing or unexpectedly small.");
       if (flags.screenshot) {
@@ -171,7 +217,7 @@ async function main() {
         await page.locator("#znPlotCanvas").screenshot({ path: flags.screenshot.replace(/\.png$/, "-references.png") });
       }
       assert.deepEqual(errors, []);
-      process.stdout.write(`Six actual workbooks overlaid and exported: ${JSON.stringify(curves)}\n`);
+      process.stdout.write(`Four original workbooks: cycle switch ${timings.join("/")} ms; zoom and total-time overlay passed. Six-file overlay CSV includes ${exported.length - 1} samples per curve.\n`);
     }
   } finally {
     await browser.close();

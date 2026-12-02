@@ -1,4 +1,4 @@
-function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, toCsv, safeName }) {
+function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, downloadBlob, toCsv, safeName }) {
   const get = (name) => document.getElementById(`zn${name}`);
   const view = document.getElementById("zn");
   const canvas = get("PlotCanvas");
@@ -24,16 +24,20 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, toCsv
   const format = (value) => Number.isFinite(value) ? Number(value.toPrecision(6)).toString() : "";
   const sessions = Object.fromEntries(["asymmetric", "symmetric"].map((mode) => [mode, {
     mode, files: [], selected: "", referenceId: "", comparisons: new Map(), loading: false, importStatus: "", plot: "time", focus: false,
+    comparisonEdited: false, plotEdited: false, importQueue: [],
   }]));
   let session = sessions.asymmetric;
   let nextId = 1;
   let rendered = null;
   let overlaySources = [];
+  let timeDisplay = null;
+  let zoomRequest = 0;
   let plotQueue = Promise.resolve();
   let plotVersion = 0;
   let tableKey = "";
   let comparisonKey = "";
   const optionMaps = new WeakMap();
+  const seriesCache = new WeakMap();
 
   function divergingFields() {
     const asym = session.mode === "asymmetric";
@@ -133,50 +137,83 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, toCsv
     return { ...raw, ...parsed, area: effectiveArea, startSign: toNumber(raw.startSign), platingSign: toNumber(raw.platingSign) };
   }
 
-  function analyzeFile(file) {
-    if (!file) return null;
-    if (!file.cache) {
-      const table = setupTable(file);
-      const settings = cacheSettings(file);
-      file.cache = { table, settings, result: settings.error ? null : ZnAnalysis.analyze(table.records, table.mapping, settings) };
-      if (file.cache.result) file.cache.plotGap = ZnAnalysis.cadenceLimit(file.cache.result.points);
+  async function analyzeFile(file) {
+    const table = setupTable(file);
+    const settings = cacheSettings(file);
+    const cache = { table, settings, result: null, pending: !settings.error };
+    file.cache = cache;
+    if (cache.pending) {
+      try {
+        cache.result = await file.source.analyze(file.sheet, table.mapping, settings);
+      } catch (error) {
+        cache.settings = { error: error.message || "Could not analyze workbook." };
+      } finally {
+        cache.pending = false;
+      }
     }
-    return file.cache;
+  }
+
+  function refreshAnalysis(file) {
+    const done = analyzeFile(file);
+    tableKey = "";
+    comparisonKey = "";
+    render();
+    const target = session;
+    done.then(() => {
+      if (target !== session || !view.classList.contains("active")) return;
+      tableKey = "";
+      comparisonKey = "";
+      render();
+    });
   }
 
   async function importFiles(incoming, target = session) {
-    if (!incoming.length || target.loading) return;
+    target.importQueue.push(...incoming);
+    if (!target.importQueue.length || target.loading) return;
     target.loading = true;
     target.importStatus = "Reading files...";
     if (target === session) get("ImportStatus").textContent = target.importStatus;
     const errors = [];
-    let first = null;
-    for (const [index, file] of incoming.entries()) {
-      target.importStatus = `Reading ${index + 1}/${incoming.length}: ${file.name}`;
+    let index = 0;
+    while (target.importQueue.length) {
+      const file = target.importQueue.shift();
+      index++;
+      target.importStatus = `Reading ${index}/${index + target.importQueue.length}: ${file.name}`;
       if (target === session) get("ImportStatus").textContent = target.importStatus;
+      let source;
       try {
-        const tables = await ZnSource.read(file, xlsx, repairRange);
+        source = await ZnSource.open(file, xlsx, repairRange);
+        const { tables } = source;
         if (!tables.length) throw new Error("No records found.");
-        for (const table of tables) table.mapping = ZnSource.mapping(table);
         const preferred = tables.findIndex((table) => /^record(?:s|[_ -]?\d+)?$/i.test(table.name) &&
           table.mapping.time !== null && table.mapping.current !== null && table.mapping.voltage !== null);
         const suitable = tables.findIndex(({ mapping }) => mapping.time !== null && mapping.voltage !== null && mapping.current !== null);
         const preset = target.mode === "symmetric" ? { plateauMethod: "auto", plateauFrom: "10", plateauTo: "90" } : {};
-        const entry = { id: String(nextId++), name: file.name, tables, sheet: Math.max(0, preferred < 0 ? suitable : preferred),
+        const entry = { id: String(nextId++), name: file.name, source, tables, sheet: Math.max(0, preferred < 0 ? suitable : preferred),
           settings: { ...defaults, ...preset, mode: target.mode }, cycle: 1 };
+        await analyzeFile(entry);
+        source.release();
         target.files.push(entry);
-        first ||= entry;
+        if (!target.selected || (!target.comparisonEdited && entry.cache.result?.rows.length &&
+            !target.files.find(({ id }) => id === target.selected)?.cache.result?.series.t.length)) target.selected = entry.id;
+        if (target.mode === "symmetric" && !target.comparisonEdited && target.comparisons.size < 4 && entry.cache.result?.rows.length) {
+          target.comparisons.set(entry.id, 0);
+          if (target.comparisons.size === 2 && !target.plotEdited) target.plot = "overlay";
+        }
+        if (target === session && view.classList.contains("active")) {
+          get("Plot").value = target.plot;
+          refreshFields();
+          render();
+        }
       } catch (error) {
+        source?.close();
         errors.push(`${file.name}: ${error.message}`);
       }
     }
-    if (first) {
-      target.selected = first.id;
-      target.referenceId = "";
-    }
     target.importStatus = errors.join(" ");
     target.loading = false;
-    if (target === session) {
+    if (target === session && view.classList.contains("active")) {
+      get("Plot").value = target.plot;
       get("ImportStatus").textContent = target.importStatus;
       refreshFields();
       render();
@@ -225,53 +262,85 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, toCsv
       marker: { color, size: 6 }, hovertemplate: "%{x:.6g}, %{y:.6g}<extra>%{fullData.name}</extra>" };
   }
 
-  function groupPoints(result, group) {
-    return result.points.slice((group.first || group.second).startIndex, (group.second || group.first).endIndex + 1);
+  function groupBounds(group) {
+    return [(group.first || group.second).startIndex, (group.second || group.first).endIndex + 1];
   }
 
-  function timeTrace(name, points, gap, color, { relative = false, dash = "solid", full = false } = {}) {
-    const origin = relative ? points[0].t : 0;
+  function sampleTime({ series, bounds, gap, relative }, range) {
+    const { t, v, i, kind } = series;
+    const [start, end] = bounds;
+    const origin = relative ? t[start] : 0;
+    const key = `${start}:${end}:${origin}:${gap}:${range || ""}`;
+    const cache = seriesCache.get(series) || new Map();
+    if (cache.has(key)) return cache.get(key);
+    let lo = start;
+    let hi = end;
+    if (range) {
+      const lower = origin + Math.min(...range) * 3600;
+      const upper = origin + Math.max(...range) * 3600;
+      while (lo < hi && !(t[lo] >= lower)) lo++;
+      lo = Math.max(start, lo - 1);
+      hi = lo;
+      while (hi < end && !(t[hi] > upper)) hi++;
+      hi = Math.min(end, hi + 1);
+    }
     const x = [];
     const y = [];
     const current = [];
-    const push = (p) => {
-      x.push(p ? (p.t - origin) / 3600 : null);
-      y.push(p?.v ?? null);
-      current.push(p?.i ?? null);
+    const push = (index) => {
+      x.push(index < 0 ? null : (t[index] - origin) / 3600);
+      y.push(index < 0 ? null : v[index]);
+      current.push(index < 0 || !Number.isFinite(i[index]) ? null : i[index]);
     };
-    // Keep source points, extrema, and the endpoints at either side of a real gap.
-    const width = full || points.length <= 18000 ? 1 : Math.ceil(points.length / 4500);
-    let first, low, high, last, lastIndex;
+    // Keep only measured values, including extrema and both sides of any gaps.
+    const width = hi - lo <= 3500 ? 1 : Math.ceil((hi - lo) / 850);
+    let first = -1;
+    let low, high, last;
+    let previous = -1;
     const flush = () => {
-      if (!first) return;
-      if (first === last) push(first);
-      else for (const p of [...new Set([first, low, high, last])].sort((a, b) => a.row - b.row)) push(p);
-      first = null;
+      if (first < 0) return;
+      push(first);
+      if (last !== first) {
+        const a = Math.min(low, high);
+        const b = Math.max(low, high);
+        if (a !== first && a !== last) push(a);
+        if (b !== a && b !== first && b !== last) push(b);
+        push(last);
+      }
+      first = -1;
     };
-    for (const [index, p] of points.entries()) {
-      if (p.t === null || p.v === null) {
+    for (let k = lo; k < hi; k++) {
+      if (!Number.isFinite(t[k]) || !Number.isFinite(v[k])) {
         flush();
-        if (x.at(-1) !== null) push(null);
-        lastIndex = undefined;
+        if (x.length && x.at(-1) !== null) push(-1);
+        previous = -1;
         continue;
       }
-      const previous = points[lastIndex];
-      if (previous && p.t - previous.t > (gap ?? 0)) {
+      if (previous >= 0 && t[k] - t[previous] > (gap ?? 0)) {
         flush();
-        push(null);
-      } else if (index % width === 0 || (previous && p.kind !== previous.kind)) {
+        push(-1);
+      } else if ((k - lo) % width === 0 || (previous >= 0 && kind[k] !== kind[previous])) {
         flush();
       }
-      if (!first) first = low = high = p;
-      if (p.v < low.v) low = p;
-      if (p.v > high.v) high = p;
-      last = p;
-      lastIndex = index;
+      if (first < 0) first = low = high = k;
+      if (v[k] < v[low]) low = k;
+      if (v[k] > v[high]) high = k;
+      last = previous = k;
     }
     flush();
+    const value = { x, y, current };
+    if (cache.size >= 8) cache.delete(cache.keys().next().value);
+    cache.set(key, value);
+    seriesCache.set(series, cache);
+    return value;
+  }
+
+  function timeTrace(source, range) {
+    const { name, gap, color, dash, relative } = source;
+    const { x, y, current } = sampleTime(source, range);
     const raw = line(name, x, y, color, { dash,
       mode: gap === null || x.length < 1000 ? "lines+markers" : "lines",
-      customdata: current, type: points.length > 30000 && dash === "solid" ? "scattergl" : "scatter" });
+      customdata: current });
     raw.marker.size = 3;
     const axis = relative ? "Cycle time" : "Time";
     raw.hovertemplate = `${axis}: %{x:.6g} h<br>Voltage: %{y:.6g} mV<br>Current: %{customdata} mA<extra>%{fullData.name}</extra>`;
@@ -284,14 +353,6 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, toCsv
     const phaseLabels = labels(settings);
     const styles = reference ? [colors.refA, colors.refB] : [colors.a, colors.b];
     const dash = reference ? "dot" : "solid";
-    if (plot === "time") {
-      const points = focus && get("Focus").checked && !reference ? groupPoints(result, focus) : result.points;
-      const raw = timeTrace(name, points, analysis.plotGap, styles[0], { dash });
-      const marks = result.phases.filter((phase) => phase.drop).map((phase) => phase.drop);
-      const flags = line(`${name} - review`, marks.map((point) => point.t / 3600), marks.map((point) => point.v), colors.alert, { mode: "markers" });
-      flags.marker.symbol = "triangle-up";
-      return marks.length ? [raw, flags] : [raw];
-    }
     if (plot === "ce") {
       return [line(`${name} - ${settings.coating ? "Apparent CE" : "CE"}`, result.rows.map(({ cycle }) => cycle),
         result.rows.map(({ ce }) => ce), styles[0], { mode: "lines+markers" })];
@@ -309,10 +370,10 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, toCsv
       const phase = focus && phaseFor(focus, index, settings.mode);
       if (!phase?.capacity) return [];
       const area = areal ? settings.area : null;
-      const trace = line(traceName, phase.capacity.q.map((value) => normalizeCapacity(value?.capacity, area)),
-        phase.capacity.q.map((value) => value?.point.v ?? null), styles[index], { dash, mode: "lines+markers",
-          customdata: phase.capacity.q.map((value) => value?.point.row ?? null) });
-      if (phase.capacity.q.length > 2000) trace.mode = "lines";
+      const { x, y, row } = phase.capacity.q;
+      const trace = line(traceName, Array.from(x, (value) => Number.isFinite(value) ? normalizeCapacity(value, area) : null),
+        Array.from(y, (value) => Number.isFinite(value) ? value : null), styles[index], { dash,
+          mode: x.length > 2000 ? "lines" : "lines+markers", customdata: row });
       trace.hovertemplate = "Capacity: %{x:.6g}<br>Voltage: %{y:.6g} mV<br>Source row: %{customdata}<extra>%{fullData.name}</extra>";
       return [trace];
     });
@@ -327,10 +388,16 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, toCsv
       const window = phase.window;
       const plotted = plot === "capacity" ? phase.capacity?.q : null;
       if (window) {
-        const observed = plotted?.filter((value) => value && value.point.v !== null &&
-          value.point.t >= window.from && value.point.t <= window.to);
-        const x = plot === "time" ? [window.from / 3600, window.to / 3600] : observed?.length ?
-          [observed[0], observed.at(-1)].map((value) => normalizeCapacity(value.capacity, areal ? settings.area : null)) : null;
+        let x = plot === "time" ? [window.from / 3600, window.to / 3600] : null;
+        if (plotted) {
+          for (let k = 0; k < plotted.x.length; k++) {
+            if (Number.isFinite(plotted.y[k]) && plotted.time[k] >= window.from && plotted.time[k] <= window.to) {
+              const value = normalizeCapacity(plotted.x[k], areal ? settings.area : null);
+              if (!x) x = [value, value];
+              else x[1] = value;
+            }
+          }
+        }
         if (x) shapes.push({ type: "rect", xref: "x", yref: "paper", x0: x[0], x1: x[1], y0: 0, y1: 1,
           fillcolor: color, opacity: 0.1, line: { width: 0 }, layer: "below" });
         if (x) shapes.push({ type: "line", xref: "x", yref: "y", x0: x[0], x1: x[1], y0: window.voltage, y1: window.voltage,
@@ -338,7 +405,7 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, toCsv
       }
       if (phase.dip) {
         const { point } = phase.dip;
-        const q = plotted?.find((value) => value?.point === point)?.capacity;
+        const q = plotted?.x[plotted.row.indexOf(point.row)];
         const x = plot === "time" ? point.t / 3600 : normalizeCapacity(q, areal ? settings.area : null);
         if (x !== null && ["capacity", "time"].includes(plot)) {
           const marker = line("Candidate dip", [x], [point.v], colors.alert, { mode: "markers", customdata: [point.row] });
@@ -372,10 +439,28 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, toCsv
         xaxis: { title: x, automargin: true, range }, yaxis: { title: y, automargin: true },
         legend: { orientation: "h", y: -0.22, x: 0, maxheight: 0.2 }, shapes, uirevision: revision,
       }, { responsive: true, displaylogo: false, toImageButtonOptions: { filename, format: "png" } });
+      canvas.removeListener?.("plotly_relayout", refineZoom);
+      canvas.on("plotly_relayout", refineZoom);
     }).catch(() => {
       if (version !== plotVersion) return;
       window.Plotly?.purge(canvas);
       canvas.textContent = "Could not render the plot.";
+    });
+  }
+
+  function refineZoom(event) {
+    const display = timeDisplay;
+    if (!display || canvas.layout?.uirevision !== display.revision) return;
+    const range = event["xaxis.range"] || [event["xaxis.range[0]"], event["xaxis.range[1]"]];
+    const reset = event["xaxis.autorange"] === true;
+    if (!reset && !range.every(Number.isFinite)) return;
+    cancelAnimationFrame(zoomRequest);
+    zoomRequest = requestAnimationFrame(() => {
+      if (display !== timeDisplay || canvas.layout?.uirevision !== display.revision || !view.classList.contains("active")) return;
+      const traces = display.sources.map((source) => sampleTime(source, reset ? undefined : range));
+      window.Plotly.restyle(canvas, { x: traces.map(({ x }) => x), y: traces.map(({ y }) => y),
+        customdata: traces.map(({ current }) => current) }, traces.map((_, k) => k))
+        .catch(() => {});
     });
   }
 
@@ -469,17 +554,19 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, toCsv
     }
   }
 
-  function renderComparison(file, visible) {
+  function renderComparison(file, plot) {
     const others = session.files.filter((entry) => entry !== file);
     const panel = get("Comparison");
-    panel.hidden = !visible || !others.length;
+    panel.hidden = !file || !others.length;
     if (panel.hidden) return;
     const selected = others.filter(({ id }) => session.comparisons.has(id));
-    get("ComparisonSummary").textContent = `Compare cells (${selected.length}/${others.length})`;
+    get("ComparisonSummary").textContent = `Compare datasets (${selected.length + 1}/${session.files.length})`;
     get("CompareAll").disabled = selected.length === others.length;
     get("CompareNone").disabled = !selected.length;
-    const key = JSON.stringify(others.map(({ id, name, label, sheet, cache }) =>
-      [id, label || name, sheet, session.comparisons.get(id), cache?.result?.rows.length]));
+    get("CompareCycles").setAttribute("aria-pressed", String(plot === "overlay"));
+    get("CompareTime").setAttribute("aria-pressed", String(plot === "time"));
+    const key = JSON.stringify([plot, others.map(({ id, name, label, sheet, cache }) =>
+      [id, label || name, sheet, session.comparisons.get(id), cache?.result?.rows.length])]);
     if (comparisonKey === key) return;
     comparisonKey = key;
     get("CompareList").replaceChildren(...others.map((entry) => {
@@ -498,7 +585,7 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, toCsv
       const picker = document.createElement("select");
       picker.dataset.cycleFor = entry.id;
       picker.setAttribute("aria-label", `Group for ${cellName(entry)}`);
-      picker.disabled = !box.checked || !entry.cache?.result?.rows.length;
+      picker.disabled = plot !== "overlay" || !box.checked || !entry.cache?.result?.rows.length;
       const group = session.comparisons.get(entry.id);
       const items = box.checked ? groupOptions(entry.cache?.result) : [];
       optionsFor(picker, [["", "Same group"], ...items], group || "");
@@ -508,18 +595,19 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, toCsv
     }));
   }
 
-  function buildOverlay(file, analysis, focus, notices) {
-    if (!focus) return [];
+  function buildOverlay(file, analysis, focus, notices, relative, baseline, ref) {
+    if (relative && !focus) return [];
     const entries = [{ file, analysis, focus }];
     for (const entry of session.files) {
-      if (entry === file || !session.comparisons.has(entry.id)) continue;
-      const cycle = session.comparisons.get(entry.id) || focus.cycle;
-      const comparison = analyzeFile(entry);
+      if (entry === file || (!session.comparisons.has(entry.id) && (relative || entry !== baseline))) continue;
+      const comparison = entry === baseline ? ref : entry.cache;
+      const cycle = session.comparisons.get(entry.id) || focus?.cycle;
       const match = comparison?.result?.rows[cycle - 1];
-      if (!match) notices.push(`${cellName(entry)}: group #${cycle} unavailable`);
+      if (relative && !match) notices.push(`${cellName(entry)}: group #${cycle} unavailable`);
+      else if (!comparison?.result || comparison.result.backwards) notices.push(`${cellName(entry)}: voltage trace unavailable`);
       else entries.push({ file: entry, analysis: comparison, focus: match });
     }
-    if (entries.length > 1) {
+    if (relative && entries.length > 1) {
       const firstPhase = focus.first || focus.second;
       if (entries.some(({ focus: match }) => {
         const phase = match.first || match.second;
@@ -532,8 +620,9 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, toCsv
       const label = cellName(entry);
       const duplicate = entries.some(({ file: other }) => other !== entry && cellName(other) === label);
       return {
-        name: `${label}${duplicate ? ` (${index + 1})` : ""} #${match.cycle}`,
-        points: groupPoints(data.result, match), gap: data.plotGap,
+        name: `${label}${duplicate ? ` (${index + 1})` : ""}${relative ? ` #${match.cycle}` : ""}`,
+        series: data.result.series, bounds: relative ? groupBounds(match) : [0, data.result.series.t.length],
+        gap: data.result.plotGap, relative,
         color: seriesColors[index % seriesColors.length], dash: seriesDashes[index % seriesDashes.length],
       };
     });
@@ -542,8 +631,8 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, toCsv
   function render() {
     const file = currentFile();
     const baseline = referenceFile();
-    const analysis = analyzeFile(file);
-    const ref = analyzeFile(baseline);
+    const analysis = file?.cache;
+    const ref = baseline?.cache;
     const result = analysis?.result;
     const settings = analysis?.settings;
     const plot = get("Plot").value;
@@ -556,6 +645,7 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, toCsv
     get("OverlayCsv").hidden = plot !== "overlay";
     get("OverlayCsv").disabled = true;
     overlaySources = [];
+    timeDisplay = null;
     const notices = [];
     rendered = null;
     if (!analysis || !result || result.backwards) {
@@ -564,43 +654,59 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, toCsv
         get("Columns").hidden = false;
         get("Columns").open = true;
       }
-      renderComparison(file, false);
-      get("Status").textContent = settings?.error || (result?.backwards ?
+      renderComparison(file, plot);
+      get("Status").textContent = analysis?.pending ? "Analyzing dataset..." : settings?.error || (result?.backwards ?
         `Elapsed time is negative or resets at source row ${result.backwards.row}. Select total time for one run only.` : "");
       showPlot([], "", "", [], undefined, "", file ? "No valid elapsed time trace" : "No Zn data loaded");
       showReadout(null);
       showTable(null);
       return;
     }
-    notices.push(`${result.points.length} source rows | ${result.rows.length} analysis ${result.rows.length === 1 ? "group" : "groups"}`);
+    notices.push(`${result.series.t.length} source rows | ${result.rows.length} analysis ${result.rows.length === 1 ? "group" : "groups"}`);
     const { missingTime, missingCurrent, missingVoltage } = result;
     if (missingTime || missingCurrent || missingVoltage) notices.push(`Missing/invalid samples: time ${missingTime}, current ${missingCurrent}, voltage ${missingVoltage}`);
-    const unknown = result.points.filter(({ kind }) => kind === "unknown").length;
+    const { unknown } = result;
     if (unknown) notices.push(`${unknown} rows with unknown phase`);
     if (settings.mode === "asymmetric" && !settings.platingSign) notices.push("Select plating current sign");
     if (settings.maxGap === null && (plot === "capacity" || plot === "ce")) notices.push("Set max. integration gap for capacity and CE");
     if (settings.mode === "asymmetric" && (settings.cutoff === null || !settings.orientation)) notices.push("Set voltage polarity and stripping cutoff for CE");
-    if (result.phases.some((phase) => phase.drop)) notices.push("Voltage drops flagged for review; not a short-circuit diagnosis");
+    if (result.drops.length) notices.push("Voltage drops flagged for review; not a short-circuit diagnosis");
     const overlay = ref?.result && !ref.result.backwards;
     if (baseline && !overlay) notices.push("Reference unavailable for this plot");
     const difference = overlay ? ZnAnalysis.compareRest(focus, reference, settings, ref.settings) : null;
     rendered = result.rows.length ? { file, analysis, focus, difference, baseline, ref, reference } : null;
-    if (plot === "overlay") {
-      overlaySources = buildOverlay(file, analysis, focus, notices);
+    renderComparison(file, plot);
+    if (plot === "overlay" || plot === "time") {
+      const relative = plot === "overlay";
+      const sources = buildOverlay(file, analysis, focus, notices, relative, baseline, ref);
+      overlaySources = relative ? sources : [];
       if (overlaySources.length) notices.unshift(`${overlaySources.length} ${overlaySources.length === 1 ? "curve" : "curves"}`);
+      else if (sources.length > 1) notices.unshift(`${sources.length} curves`);
       get("OverlayCsv").disabled = !overlaySources.length;
-      renderComparison(file, true);
-      if (session.comparisons.size === 0 && session.files.length > 1) get("Comparison").open = true;
       get("Status").textContent = notices.join(" | ");
-      const traces = overlaySources.map(({ name, points, gap, color, dash }) =>
-        timeTrace(name, points, gap, color, { dash, relative: true }));
-      showPlot(traces, "Elapsed time from group start [h]", "Voltage [mV]", [], `${safeName(file.name)}_zn_overlay`,
-        `${file.id}:overlay:${traces.map(({ name }) => name).join("|")}`, "No cycling group to overlay");
+      const highlights = relative ? { shapes: [], traces: [] } : highlight(focus, plot, settings, false);
+      const marks = relative ? [] : result.drops;
+      if (marks.length) {
+        const flags = line(`${cellName(file)} - review`, marks.map(({ t }) => t / 3600), marks.map(({ v }) => v), colors.alert, { mode: "markers" });
+        flags.marker.symbol = "triangle-up";
+        highlights.traces.push(flags);
+      }
+      let range;
+      if (!relative && focus && get("Focus").checked) {
+        const start = (focus.first || focus.second).start.t / 3600;
+        const end = (focus.second || focus.first).end.t / 3600;
+        const pad = (end - start) * 0.04 || 0.0001;
+        range = [Math.max(0, start - pad), end + pad];
+      }
+      const revision = `${file.id}:${file.sheet}:${plot}:${sources.map(({ name }) => name).join("|")}:${range || ""}`;
+      timeDisplay = { sources, revision };
+      showPlot([...sources.map((source) => timeTrace(source, range)), ...highlights.traces],
+        relative ? "Elapsed time from group start [h]" : "Total elapsed time [h]", "Voltage [mV]",
+        highlights.shapes, `${safeName(file.name)}_zn_${plot}`, revision, "No voltage trace available", range);
       showReadout(focus, settings, difference);
       showTable(analysis, focus);
       return;
     }
-    renderComparison(file, false);
     // Both samples must use the same X units when placed on the same axis.
     const areal = Boolean(settings.area && (!overlay || ref.settings.area));
     if (plot === "capacity" && overlay && !areal) notices.push("Overlay uses mAh because an electrode area is missing");
@@ -618,34 +724,36 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, toCsv
     const message = plot === "capacity" && settings.maxGap === null ? "Set an integration gap to view capacity" :
       plot === "ce" ? "No cycle has a verifiable CE" : plot === "polarization" && !settings.area ?
         "Enter the electrode area or diameter" : "No matching measurements";
-    let range;
-    if (focus && plot === "time" && get("Focus").checked) {
-      const start = (focus.first || focus.second).points[0].t / 3600;
-      const end = (focus.second || focus.first).points.at(-1).t / 3600;
-      const pad = (end - start) * 0.04 || 0.0001;
-      range = [Math.max(0, start - pad), end + pad];
-    }
     get("Status").textContent = notices.join(" | ");
     showPlot(traces, x, y, highlights.shapes, exportedName,
-      `${file.id}:${file.sheet}:${plot}:${areal}:${plot === "capacity" || range ? focus?.cycle : ""}:${Boolean(range)}`, message, range);
+      `${file.id}:${file.sheet}:${plot}:${areal}:${plot === "capacity" ? focus?.cycle : ""}`, message);
     showReadout(focus, settings, difference);
     showTable(analysis, focus);
   }
 
-  function rawCsv() {
+  async function rawCsv() {
     const file = currentFile();
     if (!file) return;
     const table = setupTable(file);
-    downloadText(`${safeName(file.name)}_${safeName(table.name)}_zn_raw.csv`, toCsv([
-      ["Source row", ...table.headers],
-      ...table.records.map(({ row, cells }) => [row, ...Array.from({ length: table.headers.length }, (_, index) => cells[index])]),
-    ]));
+    try {
+      downloadBlob(`${safeName(file.name)}_${safeName(table.name)}_zn_raw.csv`, await file.source.rawCsv(file.sheet));
+    } catch (error) {
+      get("Status").textContent = error.message || "Raw CSV export failed.";
+    }
   }
 
   function overlayCsv() {
     if (!overlaySources.length) return;
-    const traces = overlaySources.map(({ name, points, gap, color }) => timeTrace(name, points, gap, color,
-      { relative: true, full: true }));
+    const traces = overlaySources.map(({ name, series: { t, v }, bounds: [start, end], gap }) => {
+      const x = [];
+      const y = [];
+      for (let k = start; k < end; k++) {
+        if (k > start && t[k] - t[k - 1] > (gap ?? 0)) { x.push(null); y.push(null); }
+        x.push(Number.isFinite(t[k]) ? (t[k] - t[start]) / 3600 : null);
+        y.push(Number.isFinite(v[k]) ? v[k] : null);
+      }
+      return { name, x, y };
+    });
     const headings = traces.flatMap(({ name }) => [`${name} - Time [h]`, `${name} - Voltage [mV]`]);
     const count = Math.max(...traces.map(({ x }) => x.length));
     const rows = Array.from({ length: count }, (_, i) => traces.flatMap(({ x, y }) => [x[i], y[i]]));
@@ -713,8 +821,7 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, toCsv
     const columnName = (column) => column == null ? null : `${column + 1}. ${table.headers[column]}`;
     const asym = settings.mode === "asymmetric";
     const rows = result.rows.flatMap((row) => [row.first, row.second].filter(Boolean).map((phase) => {
-      const first = phase.points[0];
-      const last = phase.points.at(-1);
+      const { start: first, end: last } = phase;
       const cap = phase.capacity;
       const window = phase.window;
       const groupSummary = phase === (row.second || row.first);
@@ -724,7 +831,7 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, toCsv
       return [
         "Zn v1: raw samples; bounded trapezoids within steps", file.name, table.name, settings.mode,
         settings.electrolyte, settings.substrate, settings.area, row.cycle, row.status, row.complete, phaseName, phase.kind,
-        joined(phase.points.map(({ cycle }) => cycle)), joined(phase.steps.map(({ id }) => id)), joined(phase.steps.map(({ type }) => type)),
+        joined(phase.cycles), joined(phase.steps.map(({ id }) => id)), joined(phase.steps.map(({ type }) => type)),
         first.row, last.row, first.t, last.t, phase.current, settings.area ? Math.abs(phase.current) / settings.area : null,
         cap?.total, settings.area ? normalizeCapacity(cap?.total, settings.area) : null, cap?.covered, cap?.maxInterval,
         cap?.omitted, phase.beforeGap, phase.afterGap, phase.throughput, phase.throughputComplete, window?.voltage,
@@ -773,17 +880,16 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, toCsv
     const file = currentFile();
     file.sheet = Number(get("Sheet").value);
     file.cycle = 1;
-    file.cache = null;
-    tableKey = "";
     refreshFields();
-    render();
+    refreshAnalysis(file);
   });
   get("Remove").addEventListener("click", () => {
     const { files, selected } = session;
-    files.splice(files.findIndex(({ id }) => id === selected), 1);
+    const [removed] = files.splice(files.findIndex(({ id }) => id === selected), 1);
+    removed.source.close();
     session.comparisons.delete(selected);
     session.selected = files[0]?.id || "";
-    if (session.referenceId === session.selected) session.referenceId = "";
+    if (session.referenceId === selected || session.referenceId === session.selected) session.referenceId = "";
     refreshFields();
     render();
   });
@@ -802,10 +908,7 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, toCsv
           file.settings.plateauTo = get("PlateauTo").value = auto ? "90" : "70";
         }
       }
-      file.cache = null;
-      tableKey = "";
-      comparisonKey = "";
-      render();
+      refreshAnalysis(file);
     });
   }
   get("Cycle").addEventListener("change", () => {
@@ -826,8 +929,13 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, toCsv
     render();
   });
   get("CompareList").addEventListener("change", ({ target }) => {
+    session.comparisonEdited = true;
     if (target.dataset.cell) {
-      if (target.checked) session.comparisons.set(target.dataset.cell, 0);
+      if (target.checked) {
+        session.comparisons.set(session.selected, session.comparisons.get(session.selected) || 0);
+        session.comparisons.set(target.dataset.cell, 0);
+        if (!["time", "overlay"].includes(session.plot)) choosePlot("overlay");
+      }
       else session.comparisons.delete(target.dataset.cell);
     } else session.comparisons.set(target.dataset.cycleFor, Number(target.value));
     render();
@@ -835,13 +943,26 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, toCsv
     get("CompareList").querySelector(`[data-${field}="${target.dataset.cell || target.dataset.cycleFor}"]`)?.focus();
   });
   get("CompareAll").addEventListener("click", () => {
-    for (const { id } of session.files) if (id !== session.selected && !session.comparisons.has(id)) session.comparisons.set(id, 0);
+    session.comparisonEdited = true;
+    for (const { id } of session.files) if (!session.comparisons.has(id)) session.comparisons.set(id, 0);
+    if (!["time", "overlay"].includes(session.plot)) choosePlot("overlay");
     render();
   });
   get("CompareNone").addEventListener("click", () => {
+    session.comparisonEdited = true;
     session.comparisons.clear();
     render();
   });
+  function choosePlot(plot) {
+    session.plot = get("Plot").value = plot;
+    session.plotEdited = true;
+  }
+  for (const [id, plot] of [["CompareCycles", "overlay"], ["CompareTime", "time"]]) {
+    get(id).addEventListener("click", () => {
+      choosePlot(plot);
+      render();
+    });
+  }
   get("Table").addEventListener("click", (event) => {
     const trigger = event.target.closest("button[data-cycle]");
     if (!trigger) return;
@@ -849,8 +970,14 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, toCsv
     render();
     get("Cycle").focus({ preventScroll: true });
   });
-  get("Plot").addEventListener("change", render);
-  get("Focus").addEventListener("change", render);
+  get("Plot").addEventListener("change", () => {
+    choosePlot(get("Plot").value);
+    render();
+  });
+  get("Focus").addEventListener("change", () => {
+    session.focus = get("Focus").checked;
+    render();
+  });
   get("Results").addEventListener("toggle", render);
   get("RawCsv").addEventListener("click", rawCsv);
   get("OverlayCsv").addEventListener("click", overlayCsv);
@@ -864,13 +991,11 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, toCsv
 
   function show(mode) {
     if (mode !== session.mode) {
-      session.plot = get("Plot").value;
-      session.focus = get("Focus").checked;
       session = sessions[mode];
-      get("Plot").value = session.plot;
-      get("Focus").checked = session.focus;
       get("Comparison").open = false;
     }
+    get("Plot").value = session.plot;
+    get("Focus").checked = session.focus;
     get("Heading").textContent = mode === "asymmetric" ? "Anode Free" : "Symmetrical";
     get("ImportStatus").textContent = session.importStatus;
     refreshFields();

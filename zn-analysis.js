@@ -54,7 +54,8 @@ const ZnAnalysis = (() => {
     let missingTime = 0;
     let missingCurrent = 0;
     let missingVoltage = 0;
-    const points = records.map(({ cells, row }) => {
+    const points = [];
+    for (const { cells, row } of records) {
       const t = seconds(cells[columns.time], columns.timeUnit);
       const v = scaled(cells[columns.voltage], voltageFactors[columns.voltageUnit]);
       const i = scaled(cells[columns.current], currentFactors[columns.currentUnit]);
@@ -72,8 +73,8 @@ const ZnAnalysis = (() => {
       if (v === null) missingVoltage++;
       const backwards = t !== null && (t < 0 || (previousTime !== null && t < previousTime));
       if (t !== null) previousTime = t;
-      return { t, v, i, step, type, cycle, kind, row, backwards };
-    });
+      points.push({ t, v, i, step, type, cycle, kind, row, backwards });
+    }
     return { points, missingTime, missingCurrent, missingVoltage, backwards: points.find((point) => point.backwards) };
   }
 
@@ -391,5 +392,86 @@ const ZnAnalysis = (() => {
     return reference.ce - test.ce;
   }
 
-  return { analyze, compareRest, number, seconds, cadenceLimit };
+  function displayResult(result, prepareInput = false) {
+    const { points, phases, rows, ...status } = result;
+    const t = new Float64Array(points.length);
+    const v = new Float64Array(points.length);
+    const i = new Float64Array(points.length);
+    const kind = new Int8Array(points.length);
+    const rowIndex = prepareInput ? new Uint32Array(points.length) : null;
+    const labels = prepareInput ? new Uint32Array(3 * points.length) : null;
+    const dictionary = [""];
+    const ids = new Map([["", 0]]);
+    function intern(value) {
+      if (!ids.has(value)) {
+        ids.set(value, dictionary.length);
+        dictionary.push(value);
+      }
+      return ids.get(value);
+    }
+    let unknown = 0;
+    for (let k = 0; k < points.length; k++) {
+      const p = points[k];
+      t[k] = p.t ?? NaN;
+      v[k] = p.v ?? NaN;
+      i[k] = p.i ?? NaN;
+      kind[k] = p.kind === "unknown" ? 2 : p.kind === "rest" ? 0 : p.kind;
+      if (kind[k] === 2) unknown++;
+      if (prepareInput) {
+        rowIndex[k] = p.row;
+        labels[3 * k] = intern(p.step);
+        labels[3 * k + 1] = intern(p.type);
+        labels[3 * k + 2] = intern(p.cycle);
+      }
+    }
+    const transfers = [t.buffer, v.buffer, i.buffer, kind.buffer];
+    function phaseSummary(phase) {
+      if (!phase) return null;
+      const { points: samples, steps, capacity, ...summary } = phase;
+      let integrated = null;
+      if (capacity) {
+        const { q, ...metrics } = capacity;
+        const x = new Float64Array(q.length);
+        const y = new Float64Array(q.length);
+        const time = new Float64Array(q.length);
+        const row = new Uint32Array(q.length);
+        for (let k = 0; k < q.length; k++) {
+          x[k] = q[k]?.capacity ?? NaN;
+          y[k] = q[k]?.point.v ?? NaN;
+          time[k] = q[k]?.point.t ?? NaN;
+          row[k] = q[k]?.point.row ?? 0;
+        }
+        integrated = { ...metrics, q: { x, y, time, row } };
+        transfers.push(x.buffer, y.buffer, time.buffer, row.buffer);
+      }
+      const cycles = new Set();
+      for (const { cycle } of samples) if (cycle) cycles.add(cycle);
+      return { ...summary, start: samples[0], end: samples.at(-1), cycles: [...cycles],
+        steps: steps.map(({ id, type }) => ({ id, type })), capacity: integrated };
+    }
+    const summary = { ...status, series: { t, v, i, kind }, unknown, plotGap: cadenceLimit(points),
+      drops: phases.flatMap(({ drop }) => drop ? [drop] : []),
+      rows: rows.map(({ first, second, ...row }) => ({ ...row, first: phaseSummary(first), second: phaseSummary(second) })) };
+    if (prepareInput) transfers.push(rowIndex.buffer, labels.buffer);
+    return { summary, transfers, input: prepareInput ? { rowIndex, labels, dictionary } : null };
+  }
+
+  function analyzePrepared({ series: { t, v, i }, input: { rowIndex, labels, dictionary } }, settings) {
+    function* records() {
+      const cells = new Array(6);
+      for (let k = 0; k < t.length; k++) {
+        cells[0] = t[k];
+        cells[1] = v[k];
+        cells[2] = i[k];
+        cells[3] = dictionary[labels[3 * k]];
+        cells[4] = dictionary[labels[3 * k + 1]];
+        cells[5] = dictionary[labels[3 * k + 2]];
+        yield { row: rowIndex[k], cells };
+      }
+    }
+    return analyze(records(), { time: 0, voltage: 1, current: 2, step: 3, type: 4, cycle: 5,
+      timeUnit: "s", voltageUnit: "mV", currentUnit: "mA" }, settings);
+  }
+
+  return { analyze, compareRest, number, seconds, cadenceLimit, displayResult, analyzePrepared };
 })();

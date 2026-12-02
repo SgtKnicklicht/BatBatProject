@@ -4,7 +4,7 @@ const PROFILE_KEY = "batbat.profile.v1";
 const MEMBER_KEY = "batbat.members.v1";
 const VIEW_KEY = "batbat.activeView.v1";
 const CALC_STANDARDS_KEY = "batbat.calculatorStandards.v1";
-const APP_VERSION = "1.12.0";
+const APP_VERSION = "1.12.1";
 const CHANNEL_COLUMNS = 8;
 const CHANNEL_ROWS = 5;
 const ACTIVE_CHANNELS = CHANNEL_COLUMNS * CHANNEL_ROWS;
@@ -258,7 +258,7 @@ function boot() {
   bindNavigation();
   bindReservations();
   bindFiles();
-  znView = bindZnView({ xlsx: window.XLSX, repairRange: repairSheetRange, filesFromDropEvent, downloadText, toCsv, safeName });
+  znView = bindZnView({ xlsx: window.XLSX, repairRange: repairSheetRange, filesFromDropEvent, downloadText, downloadBlob, toCsv, safeName });
   bindReports();
   bindCalculator();
   renderMemberList();

@@ -99,6 +99,37 @@ test("CE, plateau, and candidate dip match analytical data without altering sour
   close(row.ce, 90);
 });
 
+test("worker display buffers keep every measurement, integrated charge, and phase endpoint", () => {
+  const record = [...plating, ...strip()];
+  record[8] = [...record[8]];
+  record[8][1] = null;
+  record[9] = [...record[9]];
+  record[9][1] = 0;
+  const result = analyze(record, { mode: "asymmetric" });
+  const { summary, transfers } = zn.displayResult(result);
+  const fresh = structuredClone(summary, { transfer: Array.from(transfers) });
+  assert.equal(fresh.series.t.length, record.length);
+  assert.deepEqual(Array.from(fresh.series.v), record.map((cells) => cells[1] ?? NaN));
+  assert.deepEqual(Array.from(fresh.series.i), record.map((cells) => cells[2]));
+  const [row] = fresh.rows;
+  assert.equal(row.first.start.row, 2);
+  assert.equal(row.second.end.row, 23);
+  assert.equal(row.first.dip.point.row, 3);
+  assert.ok(Number.isNaN(row.first.capacity.q.y[8]));
+  assert.equal(row.first.capacity.q.y[9], 0);
+  close(row.ce, 90);
+});
+
+test("reanalysis from compact buffers gives the same phases and capacity as reading records again", () => {
+  const record = [...plating, ...step(10, 0, flat(0, 3), "R"), ...strip(12)];
+  const result = analyze(record, { mode: "asymmetric" });
+  const { summary, input } = zn.displayResult(result, true);
+  const changes = { mode: "asymmetric", zeroMa: 0.02, plateauFrom: 20, plateauTo: 65 };
+  const fresh = zn.analyzePrepared({ series: summary.series, input }, { ...settings, ...changes });
+  assert.deepEqual(fresh.rows, analyze(record, changes).rows);
+  assert.deepEqual(fresh.points, result.points);
+});
+
 test("reverse voltage wiring gives same dip depth and CE and leaves measured signs intact", () => {
   const fixture = [...plating, ...strip()].map(([t, v, i, ...meta]) => [t, -v, -i, ...meta]);
   const [row] = analyze(fixture, { mode: "asymmetric", platingSign: 1, cutoff: -100, orientation: "max" }).rows;

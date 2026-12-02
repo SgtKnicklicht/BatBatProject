@@ -2094,6 +2094,10 @@ input[type="color"]:disabled {
   gap: 8px;
 }
 
+.zn-compare-actions [aria-pressed="true"] {
+  border-color: var(--accent);
+}
+
 .zn-compare-list {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
