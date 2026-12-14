@@ -210,8 +210,8 @@ const ZnAnalysis = (() => {
     return preceded && followed && depth >= options.dipThreshold ? { point: dip, depth } : null;
   }
 
-  function integrate(phase, maxGap) {
-    const q = [];
+  function integrate(phase, maxGap, collectSamples) {
+    const q = collectSamples ? [] : null;
     let total = 0;
     let covered = 0;
     let maxInterval = 0;
@@ -225,14 +225,14 @@ const ZnAnalysis = (() => {
           maxInterval = Math.max(maxInterval, dt);
           if (dt > maxGap || index === 0) {
             omitted += dt;
-            if (dt > 0) q.push(null);
+            if (dt > 0) q?.push(null);
             if (dt > maxGap) breaks++;
           } else {
             total += (Math.abs(point.i) + Math.abs(previous.i)) / 2 * dt / 3600;
             covered += dt;
           }
         }
-        q.push({ point, capacity: total });
+        q?.push({ point, capacity: total });
         previous = point;
       }
     }
@@ -341,7 +341,7 @@ const ZnAnalysis = (() => {
       phase.window = options.plateauMethod === "auto" ? findPlateau(phase, options) : measureWindow(phase, options);
       phase.dip = options.mode === "asymmetric" && phase.kind === firstSign ? measureDip(phase, options) : null;
       phase.drop = options.mode === "symmetric" ? voltageDrop(phase, options) : null;
-      phase.capacity = options.maxGap === null ? null : integrate(phase, options.maxGap);
+      phase.capacity = options.maxGap === null ? null : integrate(phase, options.maxGap, options.capacitySamples !== false);
       phase.current = median(p.map(({ i }) => i));
       phase.minCurrent = p.reduce((value, { i }) => Math.min(value, Math.abs(i)), Infinity);
       phase.maxCurrent = p.reduce((value, { i }) => Math.max(value, Math.abs(i)), 0);
@@ -429,7 +429,7 @@ const ZnAnalysis = (() => {
       if (!phase) return null;
       const { points: samples, steps, capacity, ...summary } = phase;
       let integrated = null;
-      if (capacity) {
+      if (capacity?.q) {
         const { q, ...metrics } = capacity;
         const x = new Float64Array(q.length);
         const y = new Float64Array(q.length);
@@ -443,6 +443,9 @@ const ZnAnalysis = (() => {
         }
         integrated = { ...metrics, q: { x, y, time, row } };
         transfers.push(x.buffer, y.buffer, time.buffer, row.buffer);
+      } else if (capacity) {
+        const { q, ...metrics } = capacity;
+        integrated = metrics;
       }
       const cycles = new Set();
       for (const { cycle } of samples) if (cycle) cycles.add(cycle);
@@ -456,17 +459,23 @@ const ZnAnalysis = (() => {
     return { summary, transfers, input: prepareInput ? { rowIndex, labels, dictionary } : null };
   }
 
-  function analyzePrepared({ series: { t, v, i }, input: { rowIndex, labels, dictionary } }, settings) {
+  function analyzePrepared(data, settings) {
+    const parts = Array.isArray(data) ? data : [data];
     function* records() {
       const cells = new Array(6);
-      for (let k = 0; k < t.length; k++) {
-        cells[0] = t[k];
-        cells[1] = v[k];
-        cells[2] = i[k];
-        cells[3] = dictionary[labels[3 * k]];
-        cells[4] = dictionary[labels[3 * k + 1]];
-        cells[5] = dictionary[labels[3 * k + 2]];
-        yield { row: rowIndex[k], cells };
+      let last = null;
+      for (const { series: { t, v, i }, input: { rowIndex, labels, dictionary } } of parts) {
+        const offset = last === null ? 0 : last + 1 - rowIndex[0];
+        for (let k = 0; k < t.length; k++) {
+          cells[0] = t[k];
+          cells[1] = v[k];
+          cells[2] = i[k];
+          cells[3] = dictionary[labels[3 * k]];
+          cells[4] = dictionary[labels[3 * k + 1]];
+          cells[5] = dictionary[labels[3 * k + 2]];
+          last = rowIndex[k] + offset;
+          yield { row: last, cells };
+        }
       }
     }
     return analyze(records(), { time: 0, voltage: 1, current: 2, step: 3, type: 4, cycle: 5,

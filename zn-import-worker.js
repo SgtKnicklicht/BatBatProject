@@ -16,7 +16,7 @@ self.onmessage = async ({ data: { id, action, params } }) => {
       const { summary, transfers } = ZnAnalysis.displayResult(ZnAnalysis.analyzePrepared(...params));
       self.postMessage({ id, value: summary }, transfers);
     } else if (action === "csv") {
-      self.postMessage({ id, value: ZnSource.csvBlob(tables[params[0]]) });
+      self.postMessage({ id, value: ZnSource.csvBlob(tables[params[0]], params[1]) });
     }
   } catch (error) {
     self.postMessage({ id, error: error.message || String(error) });

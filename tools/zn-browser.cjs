@@ -7,7 +7,7 @@ const { runInNewContext } = require("node:vm");
 const { parseArgs } = require("node:util");
 const { values: flags } = parseArgs({ options: {
   module: { type: "string" }, channel: { type: "string" }, assets: { type: "string" }, screenshot: { type: "string" },
-  url: { type: "string" }, references: { type: "string" },
+  url: { type: "string" }, references: { type: "string" }, split: { type: "string" },
 } });
 const { chromium } = require(flags.module || "playwright");
 const root = join(__dirname, "..");
@@ -46,7 +46,10 @@ async function main() {
       { name: "bare-cu.csv", mimeType: "text/csv", buffer: Buffer.from([header, ...rows].map((r) => r.join(",")).join("\n")) },
     ]);
     await page.waitForFunction(() => document.getElementById("znStatus").textContent.includes("22 source rows"));
+    await page.waitForFunction(() => document.getElementById("znDataset").options.length === 2);
     await page.waitForFunction(() => document.querySelectorAll("#znPlotCanvas .scatterlayer .point").length >= 22);
+    assert.ok(!(await page.locator("#znCutoff").isVisible()));
+    await page.locator("#znProtocol summary").first().click();
     assert.ok(await page.locator("#znCutoff").isVisible());
     await page.selectOption("#znPlatingSign", "-1");
     await page.selectOption("#znOrientation", "min");
@@ -58,9 +61,17 @@ async function main() {
     await enter("#znMaxGap", "1,01");
     await enter("#znArea", "1");
     await page.waitForFunction(() => document.getElementById("znReadout").textContent.includes("Apparent CE [%]90"));
-    await page.selectOption("#znPlot", "capacity");
-    await page.waitForFunction(() => document.getElementById("znPlotCanvas").layout?.xaxis.title.text.includes("mAh/cm\u00b2"));
-    assert.ok(await page.locator("#znPlotCanvas .scatterlayer .js-line").count() >= 2);
+    assert.equal(await page.locator('#znPlot option[value="capacity"]').count(), 0);
+    await page.selectOption("#znPlot", "ce");
+    await page.waitForFunction(() => Math.round(document.getElementById("znPlotCanvas").data?.[0]?.y[0]) === 90);
+    await page.selectOption("#znDataset", "2");
+    await page.selectOption("#znPlatingSign", "-1");
+    await page.selectOption("#znDataset", "1");
+    await page.selectOption("#znPlot", "plateaus");
+    await page.waitForFunction(() => {
+      const { data } = document.getElementById("znPlotCanvas");
+      return data?.length === 4 && data.map(({ y }) => y[0]).every(Number.isFinite);
+    });
 
     const download = async (id) => {
       const event = page.waitForEvent("download");
@@ -87,13 +98,15 @@ async function main() {
     assert.ok(await page.getByRole("heading", { name: "Symmetrical" }).isVisible());
     assert.ok(!(await page.locator("#znCutoff").isVisible()));
     assert.equal(await page.locator("#znDataset option").count(), 0);
-    const symmetricRows = [
-      ...rows,
-      ...rows.map(([t, v, ...other]) => [t + 20, v + 1, ...other]),
-    ].filter(([t]) => t !== 5);
-    await page.locator("#znFiles").setInputFiles(["zn-zn.csv", "reference-1.csv", "reference-2.csv"].map((name) => ({
+    const symmetricRows = Array.from({ length: 404 }, (_, t) => [
+      t, Math.floor(t / 101) % 2 ? 18 + t * 0.001 : -21 + t * 0.001,
+      Math.floor(t / 101) % 2 ? 1 : -1, Math.floor(t / 101), "CC", Math.floor(t / 202),
+    ]);
+    const csvFiles = (names) => names.map((name) => ({
       name, mimeType: "text/csv", buffer: Buffer.from([header, ...symmetricRows].map((r) => r.join(",")).join("\n")),
-    })));
+    }));
+    await page.locator("#znFiles").setInputFiles(csvFiles(["zn-zn.csv", "reference-1.csv", "reference-2.csv"]));
+    await page.waitForFunction(() => document.getElementById("znDataset").options.length === 3);
     await page.waitForFunction(() => document.getElementById("znReadout").textContent.includes("Positive plateau"));
     assert.ok(!(await page.locator("#znReadout").textContent()).includes("CE [%]"));
     assert.equal(await page.locator("#znDataset option").count(), 3);
@@ -120,7 +133,33 @@ async function main() {
       return layout?.xaxis.title.text.includes("Total elapsed") && data?.length === 3 &&
         data[2].name === "reference-2.csv";
     });
-    await page.selectOption("#znPlot", "plateaus");
+    await page.locator("#znFiles").setInputFiles(csvFiles(Array.from({ length: 5 }, (_, k) => `extra-${k}.csv`)));
+    await page.waitForFunction(() => document.getElementById("znDataset").options.length === 8);
+    await page.click("#znComparePlateaus");
+    await page.click("#znCompareAll");
+    await page.waitForFunction(() => document.getElementById("znPlotCanvas").data?.length === 16);
+    assert.equal(await page.locator("#znPlot").inputValue(), "plateaus");
+    const lines = await page.locator("#znPlotCanvas").evaluate(({ data }) => data.map(({ line }) => line));
+    assert.equal(new Set(lines.map(({ color }) => color)).size, 8);
+    assert.ok(lines.every(({ dash }) => dash === "solid"));
+    await enter("#znCellLabel", "Battery AS1");
+    assert.equal(await page.locator("#znDataset option:checked").textContent(), "Battery AS1 (zn-zn)");
+    await page.locator("#znStyle summary").click();
+    await page.locator("#znColor").evaluate((field) => {
+      field.value = "#223344";
+      field.dispatchEvent(new Event("change"));
+    });
+    await page.selectOption("#znDash", "dot");
+    await enter("#znLineWidth", "3");
+    await page.selectOption("#znPhase", "1");
+    await page.waitForFunction(() => {
+      const { data } = document.getElementById("znPlotCanvas");
+      return data?.length === 8 && data[0].name === "Battery AS1 - Negative" && data[0].line.color === "#223344" &&
+        data[0].line.dash === "dot" && data[0].line.width === 3;
+    });
+    const plateauCsv = source.fromText(await download("#znOverlayCsv"), false);
+    assert.equal(plateauCsv[0].cells.length, 16);
+    assert.ok(plateauCsv[0].cells[1].includes("Battery AS1 - Negative"));
     await page.locator('[data-view="anode-free"]').click();
     assert.ok(await page.getByRole("heading", { name: "Anode Free" }).isVisible());
     assert.equal(await page.locator("#znDataset option").count(), 2);
@@ -148,6 +187,51 @@ async function main() {
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
     assert.deepEqual(errors, []);
     process.stdout.write("Desktop/mobile: workbook and CSV imports, Plotly traces, CE, source rows, multi-cell overlay and downloads passed.\n");
+
+    await page.setViewportSize({ width: 1400, height: 900 });
+    await page.locator('[data-view="symmetrical"]').click();
+    await page.reload();
+    const splitBooks = await page.evaluate(({ header, rows }) => {
+      const create = (from, to) => {
+        const wb = XLSX.utils.book_new();
+        const points = rows.slice(from, to).map((cells, k) => [from + k + 1, ...cells]);
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([["DataPoint", ...header], ...points]), "record");
+        return XLSX.write(wb, { bookType: "xlsx", type: "base64" });
+      };
+      return [create(0, 7), create(7, rows.length)];
+    }, { header, rows });
+    for (const [k, name] of ["run.xlsx", "run_1.xlsx"].entries()) {
+      await page.locator("#znFiles").setInputFiles({
+        name, mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        buffer: Buffer.from(splitBooks[k], "base64"),
+      });
+      if (k === 0) await page.waitForFunction(() => document.getElementById("znStatus").textContent.includes("7 source rows"));
+    }
+    await page.waitForFunction(() => document.getElementById("znStatus").textContent.includes("22 source rows"));
+    assert.equal(await page.locator("#znDataset option").count(), 1);
+    const joined = source.fromText(await download("#znRawCsv"), false).map(({ cells }) => cells);
+    assert.equal(joined.length, 23);
+    assert.deepEqual(Array.from(joined[0].slice(0, 3)), ["Source file", "Source row", "DataPoint"]);
+    assert.deepEqual(Array.from(joined[7].slice(0, 3)), ["run.xlsx", "8", "7"]);
+    assert.deepEqual(Array.from(joined[8].slice(0, 3)), ["run_1.xlsx", "2", "8"]);
+
+    if (flags.split) {
+      assert.ok(flags.url, "HTTP URL required to test the original split workbooks.");
+      await page.setViewportSize({ width: 1400, height: 900 });
+      await page.locator('[data-view="symmetrical"]').click();
+      await page.reload();
+      const firstPart = join(flags.split, "270119-1-3-362.xlsx");
+      const secondPart = join(flags.split, "270119-1-3-362_1.xlsx");
+      await page.locator("#znFiles").setInputFiles([secondPart, firstPart]);
+      await page.waitForFunction(() => !document.getElementById("znImportStatus").textContent.startsWith("Reading"), null, { timeout: 240000 });
+      assert.equal(await page.locator("#znDataset option").count(), 1, await page.locator("#znImportStatus").textContent());
+      assert.equal(await page.locator("#znParts").textContent(), "2 files joined");
+      assert.match(await page.locator("#znStatus").textContent(), /1368827 source rows/);
+      assert.equal(await page.locator("#znDataset option:checked").textContent(), "270119-1-3-362.xlsx");
+      await page.selectOption("#znPlot", "plateaus");
+      await page.waitForFunction(() => document.getElementById("znPlotCanvas").data?.[0]?.x.length > 144);
+      process.stdout.write(`Original split workbooks joined: ${await page.locator("#znStatus").textContent()}\n`);
+    }
 
     if (flags.references) {
       assert.ok(flags.url, "HTTP URL required to test the large workbook worker.");

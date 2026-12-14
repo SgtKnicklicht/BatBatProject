@@ -97,26 +97,52 @@ const ZnSource = (() => {
     return parsed ? [parsed] : [];
   }
 
-  function csvBlob(table) {
+  function csvBlob(table, { sourceFile, includeHeader = true } = {}) {
     const cell = (value) => {
       const text = String(value ?? "");
       return /[",\r\n;]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
     };
     const chunks = [];
-    let lines = [["Source row", ...table.headers].map(cell).join(",")];
+    const prefix = sourceFile === undefined ? [] : [sourceFile];
+    let lines = includeHeader ? [[...(prefix.length ? ["Source file"] : []), "Source row", ...table.headers].map(cell).join(",")] : [];
     for (const { row, cells } of table.records) {
-      lines.push([row, ...Array.from({ length: table.headers.length }, (_, k) => cells[k])].map(cell).join(","));
+      lines.push([...prefix, row, ...Array.from({ length: table.headers.length }, (_, k) => cells[k])].map(cell).join(","));
       if (lines.length === 8192) {
         chunks.push(lines.join("\n") + "\n");
         lines = [];
       }
     }
-    chunks.push(lines.join("\n"));
+    if (lines.length) chunks.push(lines.join("\n") + (sourceFile === undefined ? "" : "\n"));
     return new Blob(chunks, { type: "text/csv;charset=utf-8" });
   }
 
   function summary(tables) {
-    return tables.map((table) => ({ name: table.name, headers: table.headers, mapping: mapping(table) }));
+    return tables.map((table) => {
+      const { name, headers, records } = table;
+      const columns = mapping(table);
+      const point = headers.findIndex((header) => /^data\s*point(?:\s*(?:id|no\.?))?$/i.test(header.trim()));
+      const boundary = ({ cells }) => ({ point: ZnAnalysis.number(cells[point]), time: ZnAnalysis.seconds(cells[columns.time], columns.timeUnit) });
+      const first = boundary(records[0]);
+      const last = boundary(records.at(-1));
+      const sequential = Number.isSafeInteger(first.point) && Number.isSafeInteger(last.point) &&
+        records.every(({ cells }, k) => ZnAnalysis.number(cells[point]) === first.point + k);
+      return { name, headers, mapping: columns, first, last, sequential, count: records.length };
+    });
+  }
+
+  function partName(name) {
+    const match = /^(.*?)(?:_([1-9]\d*))?\.xlsx$/i.exec(name);
+    return match && { key: match[1].toLowerCase(), index: Number(match[2] || 0) };
+  }
+
+  function continuous(before, after) {
+    return /^record$/i.test(before.name) && /^record$/i.test(after.name) &&
+      before.headers.length === after.headers.length &&
+      before.headers.every((name, k) => name.trim().toLowerCase() === after.headers[k].trim().toLowerCase()) &&
+      before.mapping.timeUnit === after.mapping.timeUnit && before.mapping.voltageUnit === after.mapping.voltageUnit &&
+      before.mapping.currentUnit === after.mapping.currentUnit &&
+      before.sequential && after.sequential && after.first.point === before.last.point + 1 &&
+      before.last.time !== null && after.first.time !== null && after.first.time >= before.last.time;
   }
 
   function workerClient() {
@@ -174,7 +200,11 @@ const ZnSource = (() => {
       const tables = await read(file, xlsx, repairRange);
       return { tables: summary(tables),
         analyze: (sheet, columns, settings) => ZnAnalysis.displayResult(ZnAnalysis.analyze(tables[sheet].records, columns, settings)).summary,
-        rawCsv: (sheet) => csvBlob(tables[sheet]), release() {}, close() {} };
+        prepare(sheet, columns, settings) {
+          const { summary: result, input } = ZnAnalysis.displayResult(ZnAnalysis.analyze(tables[sheet].records, columns, settings), true);
+          return { series: result.series, input };
+        },
+        rawCsv: (sheet, options) => csvBlob(tables[sheet], options), release() {}, close() {} };
     }
     // Expanded XLSX cells exist only during one import. Normalized columns survive in compact buffers.
     let parsed = await borrowWorkbook(file);
@@ -213,15 +243,48 @@ const ZnSource = (() => {
       analyses = next.catch(() => {});
       return next;
     }
-    async function rawCsv(sheet) {
+    async function prepare(sheet, columns, settings) {
+      if (prepared?.key !== JSON.stringify([sheet, columns])) await analyze(sheet, columns, settings);
+      return prepared.data;
+    }
+    async function rawCsv(sheet, options) {
       const workbook = await borrowWorkbook(file);
       try {
-        return await workbook.call("csv", [sheet]);
+        return await workbook.call("csv", [sheet, options]);
       } finally {
         workbook.release();
       }
     }
-    return { tables, analyze, rawCsv, release, close() { closed = true; release(); prepared = null; } };
+    return { tables, analyze, prepare, rawCsv, release, close() { closed = true; release(); prepared = null; } };
+  }
+
+  function joined(parts) {
+    const base = parts[0];
+    return {
+      async analyze(sheet, columns, settings) {
+        if (sheet !== base.sheet) return base.source.analyze(sheet, columns, settings);
+        const prepared = [];
+        for (const part of parts) prepared.push(await part.source.prepare(part.sheet, columns, settings));
+        if (!workerUrl || !/^https?:$/.test(workerUrl.protocol) || typeof Worker !== "function") {
+          return ZnAnalysis.displayResult(ZnAnalysis.analyzePrepared(prepared, settings)).summary;
+        }
+        const worker = workerClient();
+        try {
+          return await worker.call("reanalyze", [prepared, settings]);
+        } finally {
+          worker.close();
+        }
+      },
+      async rawCsv(sheet) {
+        if (sheet !== base.sheet) return base.source.rawCsv(sheet);
+        const chunks = [];
+        for (const [k, part] of parts.entries()) {
+          chunks.push(await part.source.rawCsv(part.sheet, { sourceFile: part.name, includeHeader: k === 0 }));
+        }
+        return new Blob(chunks, { type: "text/csv;charset=utf-8" });
+      },
+      close() { for (const part of parts) part.source.close(); },
+    };
   }
 
   function mapping(table) {
@@ -255,5 +318,5 @@ const ZnSource = (() => {
     };
   }
 
-  return { open, read, table, fromText, readWorkbook, mapping, summary, csvBlob };
+  return { open, read, table, fromText, readWorkbook, mapping, summary, csvBlob, partName, continuous, joined };
 })();

@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>BatBat Project</title>
     <link rel="preconnect" href="https://cdn.jsdelivr.net" />
-    <link rel="stylesheet" href="styles.css?v=1.12.1" />
+    <link rel="stylesheet" href="styles.css?v=1.13.0" />
   </head>
   <body>
     <div class="app-shell">
@@ -15,7 +15,7 @@
           <div>
             <strong>BatBat</strong>
             <span>Battery toolkit</span>
-            <small id="appVersion" class="app-version">v1.12.1</small>
+            <small id="appVersion" class="app-version">v1.13.0</small>
           </div>
         </div>
 
@@ -356,7 +356,7 @@
             <h1 id="znHeading">Anode Free</h1>
             <div class="action-row">
               <button type="button" class="ghost-button" id="znRawCsv" disabled>Raw CSV</button>
-              <button type="button" class="ghost-button" id="znOverlayCsv" hidden disabled>Overlay CSV</button>
+              <button type="button" class="ghost-button" id="znOverlayCsv" hidden disabled>Plot CSV</button>
               <button type="button" class="primary-button" id="znMetricsCsv" disabled>Metrics CSV</button>
             </div>
           </header>
@@ -372,8 +372,14 @@
             <aside class="zn-controls">
               <div class="zn-fields">
                 <label>Dataset<select id="znDataset" disabled></select></label>
+                <span class="zn-status" id="znParts"></span>
                 <button type="button" class="ghost-button" id="znRemove" disabled>Remove file</button>
                 <label>Cell label<input id="znCellLabel" /></label>
+                <label id="znPlatingField" hidden>Plating current sign
+                  <select id="znPlatingSign">
+                    <option value="">Select sign</option><option value="-1">Negative</option><option value="1">Positive</option>
+                  </select>
+                </label>
               </div>
 
               <details class="advanced-controls" id="znColumns" hidden>
@@ -400,8 +406,25 @@
                 </div>
               </details>
 
-              <details class="advanced-controls" open>
-                <summary>Protocol</summary>
+              <details class="advanced-controls" id="znStyle">
+                <summary>Plot style</summary>
+                <div class="zn-fields zn-style-fields">
+                  <label>Style dataset<select id="znStyleDataset"></select></label>
+                  <label>Color<input type="color" id="znColor" /></label>
+                  <label>Line pattern<select id="znDash">
+                    <option value="solid">Solid</option><option value="dash">Dashed</option>
+                    <option value="dot">Dotted</option><option value="dashdot">Dash-dot</option>
+                  </select></label>
+                  <label>Line width [px]<input type="number" id="znLineWidth" min="1" max="6" step="0.5" value="2" /></label>
+                  <label>Line markers<select id="znMarkers">
+                    <option value="auto">Auto</option><option value="on">On</option><option value="off">Off</option>
+                  </select></label>
+                  <label class="toggle-row"><input type="checkbox" id="znLegend" checked /> Legend</label>
+                </div>
+              </details>
+
+              <details class="advanced-controls" id="znProtocol">
+                <summary>Analysis settings</summary>
                 <div class="zn-fields">
                   <label>Electrode area [cm&#178;]<input id="znArea" inputmode="decimal" /></label>
                   <label>Or disc diameter [mm]<input id="znDiameter" inputmode="decimal" /></label>
@@ -414,11 +437,6 @@
                       <option value="">First observed</option><option value="1">Positive</option><option value="-1">Negative</option>
                     </select>
                   </label>
-                  <label id="znPlatingField" hidden>Plating current sign
-                    <select id="znPlatingSign">
-                      <option value="">Select sign</option><option value="-1">Negative</option><option value="1">Positive</option>
-                    </select>
-                  </label>
                   <label id="znOrientationField" hidden>Voltage polarity
                     <select id="znOrientation">
                       <option value="">Select polarity</option><option value="min">Collector minus Zn</option><option value="max">Zn minus collector</option>
@@ -429,11 +447,11 @@
                   <label class="toggle-row" id="znCoatingField" hidden>
                     <input type="checkbox" id="znCoating" checked /> Coating may be redox-active
                   </label>
+                  <label id="znReferenceField" hidden>No-rest reference<select id="znReference" disabled></select></label>
+                  <label id="znReferenceCycleField" hidden>Reference group<select id="znReferenceCycle"></select></label>
                 </div>
-              </details>
-
-              <details class="advanced-controls">
-                <summary>Measurement windows</summary>
+                <details class="zn-measurement">
+                <summary>Plateaus and review</summary>
                 <div class="zn-fields">
                   <label>Plateau method<select id="znPlateauMethod">
                     <option value="auto">Auto stable segment</option><option value="fixed">Fixed window median</option>
@@ -445,26 +463,29 @@
                   <label id="znDipThresholdField" hidden>Minimum dip [mV]<input id="znDipThreshold" inputmode="decimal" /></label>
                   <label id="znCollapseField">Voltage drop review below [mV]<input id="znCollapse" inputmode="decimal" /></label>
                 </div>
+                </details>
               </details>
             </aside>
 
             <div class="zn-stage">
               <div class="zn-toolbar">
                 <label>Plot<select id="znPlot">
-                  <option value="time">V vs total time</option><option value="capacity">V vs phase capacity</option>
+                  <option value="time">V vs total time</option>
                   <option value="overlay">Overlay cycles (V vs relative time)</option>
                   <option value="plateaus">Plateaus vs group</option><option value="polarization">Plateaus vs |j|</option>
                   <option value="ce" hidden disabled>CE vs group</option>
                 </select></label>
                 <label>Inspect group<select id="znCycle" disabled></select></label>
-                <label id="znReferenceField">No-rest reference<select id="znReference" disabled></select></label>
-                <label id="znReferenceCycleField" hidden>Reference group<select id="znReferenceCycle"></select></label>
+                <label id="znPhaseField" hidden>Phase<select id="znPhase">
+                  <option value="both">Both</option><option value="0">Positive</option><option value="1">Negative</option>
+                </select></label>
               </div>
               <details class="advanced-controls zn-comparison" id="znComparison" hidden>
                 <summary id="znComparisonSummary">Compare datasets</summary>
                 <div class="zn-compare-actions">
                   <button type="button" class="ghost-button" id="znCompareCycles">Overlay cycles</button>
                   <button type="button" class="ghost-button" id="znCompareTime">Compare total time</button>
+                  <button type="button" class="ghost-button" id="znComparePlateaus">Compare plateaus</button>
                   <button type="button" class="ghost-button" id="znCompareAll">Select all</button>
                   <button type="button" class="ghost-button" id="znCompareNone">Clear</button>
                 </div>
@@ -743,9 +764,9 @@
     <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
-    <script src="zn-analysis.js?v=1.12.1"></script>
-    <script src="zn-source.js?v=1.12.1"></script>
-    <script src="zn-view.js?v=1.12.1"></script>
-    <script src="app.js?v=1.12.1"></script>
+    <script src="zn-analysis.js?v=1.13.0"></script>
+    <script src="zn-source.js?v=1.13.0"></script>
+    <script src="zn-view.js?v=1.13.0"></script>
+    <script src="app.js?v=1.13.0"></script>
   </body>
 </html>

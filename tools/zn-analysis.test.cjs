@@ -130,6 +130,37 @@ test("reanalysis from compact buffers gives the same phases and capacity as read
   assert.deepEqual(fresh.points, result.points);
 });
 
+test("Neware continuation requires matching record columns and successive datapoints on the same timeline", () => {
+  const headers = ["DataPoint", "Total Time", "Voltage(V)", "Current(mA)", "Step Type"];
+  const get = (first, t, edit) => source.summary([source.table("record", [
+    { row: 1, cells: headers },
+    ...Array.from({ length: 10 }, (_, k) => ({ row: k + 2, cells: [first + k, `00:00:${String(t + k).padStart(2, "0")}`, -0.02, -1, "CC"] })),
+  ])]).map((part) => ({ ...part, ...edit }))[0];
+  const a = get(1, 0);
+  const b = get(11, 10);
+  assert.equal(source.partName("270119-1-3-362_1.xlsx").key, source.partName("270119-1-3-362.xlsx").key);
+  assert.equal(source.partName("270119-1-3-362_1.xlsx").index, 1);
+  assert.equal(source.continuous(a, b), true);
+  assert.equal(source.continuous(a, get(12, 10)), false);
+  assert.equal(source.continuous(a, get(10, 10)), false);
+  assert.equal(source.continuous(a, get(11, 0)), false);
+  assert.equal(source.continuous(a, get(11, 10, { headers: [...headers].reverse() })), false);
+  assert.equal(source.continuous(a, get(11, 10, { name: "steps" })), false);
+});
+
+test("a split in mid-phase does not create an extra cycle or lose integrated charge", () => {
+  const cells = [...plating, ...strip()];
+  const options = { ...settings, mode: "asymmetric" };
+  const parts = [cells.slice(0, 6), cells.slice(6)].map((rows) => {
+    const { summary, input } = zn.displayResult(analyze(rows, options), true);
+    return { series: summary.series, input };
+  });
+  assert.deepEqual(zn.analyzePrepared(parts, options), analyze(cells, options));
+  const { summary } = zn.displayResult(zn.analyzePrepared(parts, { ...options, capacitySamples: false }));
+  assert.equal(summary.rows[0].first.capacity.q, undefined);
+  close(summary.rows[0].ce, 90);
+});
+
 test("reverse voltage wiring gives same dip depth and CE and leaves measured signs intact", () => {
   const fixture = [...plating, ...strip()].map(([t, v, i, ...meta]) => [t, -v, -i, ...meta]);
   const [row] = analyze(fixture, { mode: "asymmetric", platingSign: 1, cutoff: -100, orientation: "max" }).rows;

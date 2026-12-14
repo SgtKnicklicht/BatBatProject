@@ -2113,6 +2113,28 @@ input[type="color"]:disabled {
   align-items: center;
 }
 
+.zn-compare-row-simple {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.zn-swatch {
+  inline-size: 0.75rem;
+  block-size: 0.75rem;
+  flex: 0 0 0.75rem;
+  border: 1px solid #ffffff80;
+  border-radius: 2px;
+}
+
+.zn-style-fields input[type="color"] {
+  width: 100%;
+  min-height: 36px;
+  padding: 3px 6px;
+}
+
+.zn-measurement {
+  margin-top: 12px;
+}
+
 .zn-compare-row .toggle-row {
   min-width: 0;
   text-transform: none;
