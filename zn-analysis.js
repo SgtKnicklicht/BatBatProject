@@ -317,7 +317,10 @@ const ZnAnalysis = (() => {
       const status = issue || (!first || !second ? "Unpaired phase" : !complete ? "Incomplete phase or sampling gap" : "Paired");
       const ce = options.mode === "asymmetric" && complete && first.capacity?.total > 0 && second.capacity?.total > 0 &&
         second.reachedCutoff ? 100 * (second.capacity.total / first.capacity.total) : null;
-      rows.push({ cycle, first, second, restSeconds, restStartRow, restEndRow, restStartTime, restEndTime, complete, status, ce,
+      const a = first?.window?.voltage;
+      const b = second?.window?.voltage;
+      const plateauDifference = !issue && Number.isFinite(a) && Number.isFinite(b) ? Math.abs(a - b) : null;
+      rows.push({ cycle, first, second, restSeconds, restStartRow, restEndRow, restStartTime, restEndTime, complete, status, ce, plateauDifference,
         throughput: (second || first).throughput, throughputComplete: (second || first).throughputComplete });
     }
 

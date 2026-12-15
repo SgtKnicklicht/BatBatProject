@@ -416,6 +416,20 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, downl
     return raw;
   }
 
+  function phaseSelection(plot) {
+    const phase = session.plotStyle.phase;
+    return phase === "difference" && plot !== "plateaus" ? "both" : phase;
+  }
+
+  function metricYLabel(plot) {
+    if (plot === "ce") return "CE [%]";
+    return phaseSelection(plot) === "difference" ? "Plateau difference [mV]" : "Voltage [mV]";
+  }
+
+  function metricFileTag(plot) {
+    return phaseSelection(plot) === "difference" ? "plateau_difference" : plot;
+  }
+
   function plotFor(file, analysis, plot, name) {
     const { result, settings } = analysis;
     const { color, dash } = file;
@@ -424,8 +438,19 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, downl
         result.rows.map(({ ce }) => ce), color, { dash, mode: lineMode(true) })];
     }
     if (plot === "polarization" && !settings.area) return [];
-    return labels(settings).flatMap((label, index) => {
-      if (session.plotStyle.phase !== "both" && Number(session.plotStyle.phase) !== index) return [];
+    const phase = phaseSelection(plot);
+    const phaseLabels = labels(settings);
+    if (phase === "difference") {
+      const customdata = result.rows.map((row) => phaseLabels.map((_, index) =>
+        phaseFor(row, index, settings.mode)?.window?.voltage ?? null));
+      const trace = line(name, result.rows.map(({ cycle }) => cycle), result.rows.map(({ plateauDifference }) => plateauDifference),
+        color, { dash, mode: lineMode(true), customdata });
+      trace.hovertemplate = `Group %{x}<br>Plateau difference: %{y:.5g} mV<br>${phaseLabels[0]}: %{customdata[0]:.5g} mV<br>` +
+        `${phaseLabels[1]}: %{customdata[1]:.5g} mV<extra>%{fullData.name}</extra>`;
+      return [trace];
+    }
+    return phaseLabels.flatMap((label, index) => {
+      if (phase !== "both" && Number(phase) !== index) return [];
       const phases = result.rows.map((row) => phaseFor(row, index, settings.mode));
       const x = plot === "polarization" ? phases.map((phase) => phase ? Math.abs(phase.current) / settings.area : null) :
         result.rows.map(({ cycle }) => cycle);
@@ -539,9 +564,9 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, downl
         [window.spread == null ? "" : `Spread ${format(window.spread)} mV`, `Slope ${format(window.slope)} mV/h`].filter(Boolean).join(" | ") :
         auto ? "No stable segment found" : "No valid window within a single step"));
     }
-    if (a?.window && b?.window) {
+    if (row.plateauDifference !== null) {
       target.append(metric(settings.plateauMethod === "auto" ? "Plateau separation [mV]" : "Window separation [mV]",
-        format(Math.abs(a.window.voltage - b.window.voltage))));
+        format(row.plateauDifference)));
     }
     if (settings.area) {
       for (const [index, phase] of [a, b].entries()) {
@@ -697,7 +722,9 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, downl
     const plot = get("Plot").value;
     const phaseLabels = session.mode === "symmetric" ? ["Positive", "Negative"] : ["Plating", "Stripping"];
     get("PhaseField").hidden = !["plateaus", "polarization"].includes(plot);
-    optionsFor(get("Phase"), [["both", "Both"], ["0", phaseLabels[0]], ["1", phaseLabels[1]]], session.plotStyle.phase);
+    const phaseOptions = [["both", "Both"], ["0", phaseLabels[0]], ["1", phaseLabels[1]]];
+    if (plot === "plateaus") phaseOptions.push(["difference", "Difference (absolute)"]);
+    optionsFor(get("Phase"), phaseOptions, phaseSelection(plot));
     const focus = cycleFor(file, result, get("Cycle"));
     const reference = cycleFor(baseline, ref?.result, get("ReferenceCycle"));
     get("ReferenceCycleField").hidden = !baseline;
@@ -776,17 +803,18 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, downl
       else if (plot === "polarization" && !entry.cache.settings.area) notices.push(`${cellName(entry)}: no electrode area`);
     }
     const x = plot === "polarization" ? `Median current density |j| [${currentDensityUnit}]` : "Analysis group";
-    const y = plot === "ce" ? "CE [%]" : "Voltage [mV]";
+    const y = metricYLabel(plot);
     const traces = compared.flatMap((entry) => entry.cache?.result && !entry.cache.result.backwards
       ? plotFor(entry, entry.cache, plot, distinctName(entry, compared)) : []);
     plottedMetrics = traces;
     get("OverlayCsv").disabled = !traces.some((trace) => trace.y.some(Number.isFinite));
     if (compared.length > 1 && plot === "plateaus") notices.unshift("Compared by group number, not by current");
     const message = plot === "ce" ? "No cycle has a verifiable CE" :
-      plot === "polarization" ? "No matching measurements with an electrode area" : "No matching measurements";
+      plot === "polarization" ? "No matching measurements with an electrode area" :
+      phaseSelection(plot) === "difference" ? "No groups with two valid plateau values" : "No matching measurements";
     get("Status").textContent = notices.join(" | ");
-    showPlot(traces, x, y, [], `${safeName(file.name)}_zn_${plot}`,
-      `${file.id}:${file.sheet}:${plot}:${compared.map(({ id }) => id).join("|")}:${session.plotStyle.phase}`, message);
+    showPlot(traces, x, y, [], `${safeName(file.name)}_zn_${metricFileTag(plot)}`,
+      `${file.id}:${file.sheet}:${plot}:${compared.map(({ id }) => id).join("|")}:${phaseSelection(plot)}`, message);
     showReadout(focus, settings, difference);
     showTable(analysis, focus);
   }
@@ -806,11 +834,11 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, downl
     if (plottedMetrics.length) {
       const plot = get("Plot").value;
       const xLabel = plot === "polarization" ? "|j| [mA/cm^2]" : "Analysis group";
-      const yLabel = plot === "ce" ? "CE [%]" : "Voltage [mV]";
+      const yLabel = metricYLabel(plot);
       const headings = plottedMetrics.flatMap(({ name }) => [`${name} - ${xLabel}`, `${name} - ${yLabel}`]);
       const count = Math.max(...plottedMetrics.map(({ x }) => x.length));
       const rows = Array.from({ length: count }, (_, i) => plottedMetrics.flatMap(({ x, y }) => [x[i], y[i]]));
-      downloadText(`${safeName(currentFile().name)}_zn_${plot}.csv`, toCsv([headings, ...rows]));
+      downloadText(`${safeName(currentFile().name)}_zn_${metricFileTag(plot)}.csv`, toCsv([headings, ...rows]));
       return;
     }
     if (!overlaySources.length) return;
@@ -851,7 +879,7 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, downl
       const a = positive?.window;
       const b = negative?.window;
       const values = [cellName(file), row.cycle, row.status, positive?.current, negative?.current, a?.voltage, b?.voltage,
-        a && b ? Math.abs(a.voltage - b.voltage) : null, row.restStartRow === null ? null : row.restSeconds,
+        row.plateauDifference, row.restStartRow === null ? null : row.restSeconds,
         a?.from, a?.to, b?.from, b?.to, a?.spread, b?.spread];
       if (settings.area) values.push(positive ? Math.abs(positive.current) / settings.area : null,
         negative ? Math.abs(negative.current) / settings.area : null);
@@ -906,7 +934,7 @@ function bindZnView({ xlsx, repairRange, filesFromDropEvent, downloadText, downl
         cap?.total, settings.area ? normalizeCapacity(cap?.total, settings.area) : null, cap?.covered, cap?.maxInterval,
         cap?.omitted, phase.beforeGap, phase.afterGap, phase.throughput, phase.throughputComplete, window?.voltage,
         window?.slope, window?.count, window?.startRow, window?.endRow, window?.from, window?.to, phase.dip?.depth, phase.dip?.point.row,
-        groupSummary && row.first?.window && row.second?.window ? Math.abs(row.first.window.voltage - row.second.window.voltage) : null,
+        groupSummary ? row.plateauDifference : null,
         settings.area ? normalizeCapacity(phase.throughput, settings.area) : null,
         phase.drop?.row, groupSummary && row.restStartRow !== null ? row.restSeconds : null,
         groupSummary ? row.restStartRow : null, groupSummary ? row.restEndRow : null, groupSummary ? row.ce : null,

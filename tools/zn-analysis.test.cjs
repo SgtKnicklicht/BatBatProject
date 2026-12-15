@@ -24,6 +24,23 @@ const close = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-1
 
 const automatic = { maxGap: null, plateauMethod: "auto", plateauFrom: 10, plateauTo: 90, plateauDrift: 5 };
 
+test("plateau difference uses both signed voltages from the same unambiguous group", () => {
+  for (const mode of ["symmetric", "asymmetric"]) {
+    const pair = analyze([...plating, ...strip()], { mode }).rows[0];
+    assert.equal(pair.plateauDifference, 22);
+    const equal = analyze([...step(0, -1, flat(0), "P"), ...step(10, 1, flat(0), "S")], { mode }).rows[0];
+    assert.equal(equal.plateauDifference, 0);
+    const unpaired = analyze(plating, { mode }).rows[0];
+    assert.equal(unpaired.plateauDifference, null);
+    const missing = analyze([...plating, ...step(10, 1, flat(null), "S")], { mode }).rows[0];
+    assert.equal(missing.plateauDifference, null);
+    const repeated = analyze([...plating, ...step(10, 0, flat(0, 3), "R"),
+      ...step(12, -1, flat(-10), "P2"), ...strip(22)], { mode }).rows.at(-1);
+    assert.equal(repeated.status, "Ambiguous phase pairing");
+    assert.equal(repeated.plateauDifference, null);
+  }
+});
+
 test("stable segment search excludes a nucleation transient and late polarization", () => {
   const voltages = Array.from({ length: 201 }, (_, t) => t < 80 ? -100 + t : t < 155 ? -20 : -20 - (t - 155));
   const record = step(0, -0.77, voltages, "P");

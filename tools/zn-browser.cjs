@@ -87,6 +87,17 @@ async function main() {
     assert.equal(stripping[names.indexOf("Source last row")], "25");
     assert.equal(plating[names.indexOf("CE [%]")], "");
     assert.equal(Math.round(Number(stripping[names.indexOf("CE [%]")])), 90);
+    assert.equal(stripping[names.indexOf("Plateau separation [mV]")], "22");
+    await page.selectOption("#znPhase", "difference");
+    await page.waitForFunction(() => {
+      const { data, layout } = document.getElementById("znPlotCanvas");
+      return layout?.yaxis.title.text === "Plateau difference [mV]" && data?.length === 2 &&
+        data.every(({ y }) => y[0] === 22);
+    });
+    const anodeDifference = source.fromText(await download("#znOverlayCsv"), false);
+    assert.equal(anodeDifference[0].cells.length, 4);
+    assert.equal(anodeDifference[0].cells[1], "test.xlsx - Plateau difference [mV]");
+    assert.deepEqual(Array.from(anodeDifference[1].cells), ["1", "22", "1", "22"]);
     const raw = await download("#znRawCsv");
     assert.ok(raw.includes("5,1,-60,-3.6,P,CC,1"));
 
@@ -102,9 +113,11 @@ async function main() {
       t, Math.floor(t / 101) % 2 ? 18 + t * 0.001 : -21 + t * 0.001,
       Math.floor(t / 101) % 2 ? 1 : -1, Math.floor(t / 101), "CC", Math.floor(t / 202),
     ]);
-    const csvFiles = (names) => names.map((name) => ({
-      name, mimeType: "text/csv", buffer: Buffer.from([header, ...symmetricRows].map((r) => r.join(",")).join("\n")),
-    }));
+    const csvFiles = (names) => names.map((name) => {
+      const records = name === "extra-4.csv" ? symmetricRows.slice(0, 303) :
+        name === "extra-3.csv" ? symmetricRows.map(([t, , ...rest]) => [t, 0, ...rest]) : symmetricRows;
+      return { name, mimeType: "text/csv", buffer: Buffer.from([header, ...records].map((r) => r.join(",")).join("\n")) };
+    });
     await page.locator("#znFiles").setInputFiles(csvFiles(["zn-zn.csv", "reference-1.csv", "reference-2.csv"]));
     await page.waitForFunction(() => document.getElementById("znDataset").options.length === 3);
     await page.waitForFunction(() => document.getElementById("znReadout").textContent.includes("Positive plateau"));
@@ -160,6 +173,23 @@ async function main() {
     const plateauCsv = source.fromText(await download("#znOverlayCsv"), false);
     assert.equal(plateauCsv[0].cells.length, 16);
     assert.ok(plateauCsv[0].cells[1].includes("Battery AS1 - Negative"));
+    await page.selectOption("#znPhase", "difference");
+    await page.waitForFunction(() => {
+      const { data, layout } = document.getElementById("znPlotCanvas");
+      return layout?.yaxis.title.text === "Plateau difference [mV]" && data?.length === 8 &&
+        data[0].name === "Battery AS1" && data[7].y[1] === null;
+    });
+    const differences = source.fromText(await download("#znOverlayCsv"), false);
+    assert.equal(differences[0].cells.length, 16);
+    assert.equal(differences[0].cells[1], "Battery AS1 - Plateau difference [mV]");
+    assert.ok(Number(differences[1].cells[1]) > 39 && Number(differences[1].cells[1]) < 40);
+    assert.equal(differences[1].cells[13], "0");
+    assert.equal(differences[2].cells[14], "2");
+    assert.equal(differences[2].cells[15], "");
+    await page.selectOption("#znPlot", "polarization");
+    assert.equal(await page.locator("#znPhase").inputValue(), "both");
+    await page.selectOption("#znPlot", "plateaus");
+    assert.equal(await page.locator("#znPhase").inputValue(), "difference");
     await page.locator('[data-view="anode-free"]').click();
     assert.ok(await page.getByRole("heading", { name: "Anode Free" }).isVisible());
     assert.equal(await page.locator("#znDataset option").count(), 2);
